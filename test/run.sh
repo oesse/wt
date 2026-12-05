@@ -1,0 +1,762 @@
+#!/bin/sh
+# Black-box tests for wt at the shell seam: source the real wrapper in a
+# fresh zsh/bash, run against a temporary HOME and temporary repositories,
+# and assert only observable behavior.
+
+set -u
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+BIN_DIR="$ROOT/bin"
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/wt-test.XXXXXX")
+cleanup() { rm -rf "$TMP_ROOT"; }
+trap cleanup EXIT HUP INT TERM
+
+SHELLS=${WT_TEST_SHELLS:-"zsh bash"}
+WANT="$*"
+
+PASS=0
+FAIL=0
+CURRENT=""
+TEST_TEST_FAILED=0
+
+should_run() {
+  [ -z "$WANT" ] && return 0
+  for w in $WANT; do [ "$w" = "$1" ] && return 0; done
+  return 1
+}
+
+test_fail() {
+  TEST_FAILED=1
+  printf '# FAIL %s [%s]: %s\n' "$CURRENT" "${TEST_SHELL:-?}" "$1" >&2
+  if [ "$#" -ge 3 ]; then
+    printf '#   expected: %s\n#   actual:   %s\n' "$2" "$3" >&2
+  fi
+}
+
+assert_status() {
+  [ "$STATUS" = "$1" ] || test_fail "exit status" "$1" "$STATUS"
+}
+
+assert_eq() {
+  [ "$2" = "$3" ] || test_fail "$1" "$2" "$3"
+}
+
+assert_file_eq() {
+  actual=$(cat "$2" 2>/dev/null || true)
+  [ "$actual" = "$1" ] || test_fail "$3" "$1" "$actual"
+}
+
+assert_file_contains() {
+  grep -Fq -- "$1" "$2" 2>/dev/null || test_fail "$3" "contains: $1" "$(cat "$2" 2>/dev/null)"
+}
+
+assert_file_empty() {
+  [ ! -s "$2" ] || test_fail "$3" "empty" "$(cat "$2" 2>/dev/null)"
+}
+
+assert_file_exists() {
+  { [ -e "$1" ] || [ -L "$1" ]; } || test_fail "$2" "exists: $1" "missing"
+}
+
+assert_file_missing() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    test_fail "$2" "missing: $1" "exists"
+  fi
+}
+
+assert_branch_exists() {
+  git -C "$1" show-ref --verify --quiet "refs/heads/$2" \
+    || test_fail "${3:-branch $2 exists}" "branch $2 exists" "missing"
+}
+
+assert_branch_missing() {
+  git -C "$1" show-ref --verify --quiet "refs/heads/$2" \
+    && test_fail "${3:-branch $2 missing}" "branch $2 missing" "exists"
+}
+
+assert_registered() {
+  git -C "$1" worktree list --porcelain | grep -Fqx "worktree $2" \
+    || test_fail "${3:-registered: $2}" "registered: $2" "$(git -C "$1" worktree list --porcelain)"
+}
+
+assert_not_registered() {
+  git -C "$1" worktree list --porcelain | grep -Fqx "worktree $2" \
+    && test_fail "${3:-not registered: $2}" "not registered: $2" "registered"
+}
+
+real() {
+  (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+stdout_line() {
+  sed -n "$1p" "$STDOUT"
+}
+
+make_repo() {
+  d=$1
+  branch=${2:-main}
+  mkdir -p "$d"
+  git -C "$d" init -q -b "$branch"
+  git -C "$d" config user.name Test
+  git -C "$d" config user.email test@example.com
+  printf 'initial\n' >"$d/file.txt"
+  git -C "$d" add file.txt
+  git -C "$d" commit -q -m initial
+}
+
+add_origin() {
+  repo=$1
+  git init -q --bare "$WORK/origin.git"
+  git -C "$repo" remote add origin "$WORK/origin.git"
+  git -C "$repo" push -q -u origin "$(git -C "$repo" symbolic-ref --short HEAD)"
+}
+
+run_wt() {
+  dir=$1
+  shift
+  STDOUT="$WORK/stdout"
+  STDERR="$WORK/stderr"
+  STATUS_FILE="$WORK/status"
+  CWD_FILE="$WORK/cwd"
+  : >"$STDOUT"
+  : >"$STDERR"
+  : >"$STATUS_FILE"
+  : >"$CWD_FILE"
+
+  if [ "$TEST_SHELL" = "zsh" ]; then
+    wrapper=${WT_WRAPPER_OVERRIDE:-"$ROOT/shell/wt.zsh"}
+    (
+      cd -P "$dir" || exit 99
+      PATH="$BIN_DIR:$PATH" \
+      HOME="$HOME_DIR" \
+      XDG_CONFIG_HOME="$HOME_DIR/.config" \
+      GIT_CONFIG_GLOBAL="$HOME_DIR/.gitconfig" \
+      GIT_CONFIG_SYSTEM=/dev/null \
+      GIT_CONFIG_NOSYSTEM=1 \
+      GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+      GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+      WT_CWD_FILE="$CWD_FILE" \
+        zsh -f -c 'source "$1" || exit 98; shift; wt "$@"; st=$?; pwd -P >"$WT_CWD_FILE"; exit $st' \
+        wt "$wrapper" "$@"
+    ) >"$STDOUT" 2>"$STDERR"
+  else
+    wrapper=${WT_WRAPPER_OVERRIDE:-"$ROOT/shell/wt.bash"}
+    (
+      cd -P "$dir" || exit 99
+      PATH="$BIN_DIR:$PATH" \
+      HOME="$HOME_DIR" \
+      XDG_CONFIG_HOME="$HOME_DIR/.config" \
+      GIT_CONFIG_GLOBAL="$HOME_DIR/.gitconfig" \
+      GIT_CONFIG_SYSTEM=/dev/null \
+      GIT_CONFIG_NOSYSTEM=1 \
+      GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com \
+      GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com \
+      WT_CWD_FILE="$CWD_FILE" \
+        bash --noprofile --norc -c 'source "$1" || exit 98; shift; wt "$@"; st=$?; pwd -P >"$WT_CWD_FILE"; exit $st' \
+        wt "$wrapper" "$@"
+    ) >"$STDOUT" 2>"$STDERR"
+  fi
+  STATUS=$?
+  CWD=$(cat "$CWD_FILE" 2>/dev/null || true)
+}
+
+run_test() {
+  name=$1
+  CURRENT=$name
+  TEST_FAILED=0
+  WORK="$TMP_ROOT/$name-$TEST_SHELL"
+  HOME_DIR="$WORK/home"
+  mkdir -p "$WORK" "$HOME_DIR"
+  HOME_DIR=$(cd "$HOME_DIR" && pwd -P)
+  BIN_DIR="$ROOT/bin"
+  WT_WRAPPER_OVERRIDE=""
+  export HOME_DIR
+  "test_$name"
+  if [ "$TEST_FAILED" -eq 0 ]; then
+    PASS=$((PASS + 1))
+    printf 'ok %d - %s [%s]\n' "$PASS" "$name" "$TEST_SHELL"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'not ok - %s [%s]\n' "$name" "$TEST_SHELL"
+  fi
+}
+
+# --- Listing -------------------------------------------------------------
+
+test_list_outside_repo_errors() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside"
+  assert_status 1
+  assert_file_contains "not inside a git repository" "$STDERR" "error mentions repository"
+  assert_file_empty "$STDOUT" "stdout is empty"
+}
+
+test_list_marks_current_worktree() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo"
+  assert_status 0
+  assert_file_contains "* main" "$STDOUT" "current worktree is marked"
+  assert_file_contains "$(real "$repo")" "$STDOUT" "main path is shown"
+}
+
+test_list_orders_main_first_then_names() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" worktree add -q -b feat/one "$WORK/extra/one" main
+  run_wt "$repo"
+  assert_status 0
+  case "$(stdout_line 1)" in
+    *main*) : ;;
+    *) test_fail "main is first" "line starting with main" "$(stdout_line 1)" ;;
+  esac
+  case "$(stdout_line 2)" in
+    *feat/one*) : ;;
+    *) test_fail "named worktree second" "line containing feat/one" "$(stdout_line 2)" ;;
+  esac
+  assert_file_contains "$(real "$WORK/extra/one")" "$STDOUT" "plain-git worktree is listed"
+}
+
+test_list_abbreviates_home() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" worktree add -q -b x "$HOME_DIR/.worktrees/repo/x" main
+  run_wt "$repo"
+  assert_status 0
+  assert_file_contains "~/.worktrees/repo/x" "$STDOUT" "home is abbreviated"
+  if grep -Fq "$HOME_DIR/.worktrees" "$STDOUT" 2>/dev/null; then
+    test_fail "full home is not shown" "no $HOME_DIR" "$(cat "$STDOUT")"
+  fi
+}
+
+test_list_labels_detached_worktrees() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" worktree add -q --detach "$WORK/detached" main
+  run_wt "$repo"
+  assert_status 0
+  assert_file_contains "(detached " "$STDOUT" "detached worktree has a label"
+}
+
+test_list_ls_alias() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" worktree add -q -b feat "$WORK/extra/feat" main
+  run_wt "$repo"
+  bare=$(cat "$STDOUT")
+  run_wt "$repo" ls
+  assert_status 0
+  assert_eq "ls matches bare listing" "$bare" "$(cat "$STDOUT")"
+}
+
+test_list_from_subdirectory_marks_current() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" worktree add -q -b feat "$WORK/extra/feat" main
+  mkdir -p "$WORK/extra/feat/sub"
+  run_wt "$WORK/extra/feat/sub"
+  assert_status 0
+  assert_file_contains "* feat" "$STDOUT" "linked worktree is marked"
+  assert_file_contains "  main" "$STDOUT" "main is not marked"
+}
+
+TEST_NAMES="list_outside_repo_errors list_marks_current_worktree list_orders_main_first_then_names list_abbreviates_home list_labels_detached_worktrees list_ls_alias list_from_subdirectory_marks_current"
+
+# --- Creation ------------------------------------------------------------
+
+test_create_new_branch_from_default() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  assert_eq "cwd is the target" "$(real "$target")" "$CWD"
+  assert_branch_exists "$repo" feat
+  assert_registered "$repo" "$(real "$target")"
+  assert_file_exists "$target/file.txt" "target is populated"
+  assert_eq "branch starts at default branch" \
+    "$(git -C "$repo" rev-parse main)" "$(git -C "$repo" rev-parse feat)"
+  assert_file_contains "created branch" "$STDERR" "creation is reported"
+}
+
+test_create_is_idempotent() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  run_wt "$repo" feat
+  assert_status 0
+  assert_eq "cwd is the existing target" "$(real "$target")" "$CWD"
+  count=$(git -C "$repo" worktree list --porcelain | grep -c '^worktree ')
+  assert_eq "only one worktree was added" 2 "$count"
+}
+
+test_create_attaches_existing_branch() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" branch existing main
+  target="$HOME_DIR/.worktrees/repo/existing"
+  run_wt "$repo" existing
+  assert_status 0
+  assert_eq "cwd is the target" "$(real "$target")" "$CWD"
+  assert_branch_exists "$repo" existing
+  assert_file_contains "attached" "$STDERR" "attachment is reported"
+}
+
+test_create_tracks_remote_only_branch() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  add_origin "$repo"
+  git -C "$repo" push -q origin main:remote-only
+  git -C "$repo" branch -D remote-only >/dev/null 2>&1 || true
+  target="$HOME_DIR/.worktrees/repo/remote-only"
+  run_wt "$repo" remote-only
+  assert_status 0
+  assert_eq "cwd is the target" "$(real "$target")" "$CWD"
+  assert_branch_exists "$repo" remote-only
+  assert_eq "branch tracks origin" "origin/remote-only" \
+    "$(git -C "$repo" rev-parse --abbrev-ref 'remote-only@{upstream}' 2>/dev/null)"
+}
+
+test_create_uses_default_branch_not_head() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" checkout -q -b work
+  printf 'more\n' >>"$repo/file.txt"
+  git -C "$repo" add file.txt
+  git -C "$repo" commit -q -m more
+  main_sha=$(git -C "$repo" rev-parse main)
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  assert_eq "new branch starts at main, not HEAD" "$main_sha" "$(git -C "$target" rev-parse HEAD)"
+}
+
+test_create_respects_base_override() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" checkout -q -b work
+  printf 'more\n' >>"$repo/file.txt"
+  git -C "$repo" add file.txt
+  git -C "$repo" commit -q -m more
+  work_sha=$(git -C "$repo" rev-parse work)
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat --base work
+  assert_status 0
+  assert_eq "new branch starts at the requested base" "$work_sha" "$(git -C "$target" rev-parse HEAD)"
+}
+
+test_create_uses_origin_head_before_local_main() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  add_origin "$repo"
+  git -C "$repo" remote set-head origin -a >/dev/null
+  first=$(git -C "$repo" rev-parse main)
+  printf 'ahead\n' >>"$repo/file.txt"
+  git -C "$repo" add file.txt
+  git -C "$repo" commit -q -m ahead
+  git -C "$repo" push -q origin main
+  git -C "$repo" reset -q --hard "$first"
+  origin_sha=$(git -C "$repo" rev-parse origin/main)
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  assert_eq "new branch starts at origin/HEAD" "$origin_sha" "$(git -C "$target" rev-parse HEAD)"
+  if git -C "$repo" rev-parse --abbrev-ref 'feat@{upstream}' >/dev/null 2>&1; then
+    test_fail "new branch has no upstream" "none" "an upstream was set"
+  fi
+}
+
+test_create_slashed_name_creates_nested_target() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  target="$HOME_DIR/.worktrees/repo/feat/x"
+  run_wt "$repo" feat/x
+  assert_status 0
+  assert_eq "cwd is the nested target" "$(real "$target")" "$CWD"
+  assert_branch_exists "$repo" feat/x
+  assert_file_exists "$target/file.txt" "nested target is populated"
+}
+
+test_create_goes_to_branch_checked_out_elsewhere() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  elsewhere="$WORK/elsewhere"
+  git -C "$repo" worktree add -q -b manual "$elsewhere" main
+  run_wt "$repo" manual
+  assert_status 0
+  assert_eq "cwd is the existing worktree" "$(real "$elsewhere")" "$CWD"
+  assert_file_missing "$HOME_DIR/.worktrees/repo/manual" "no duplicate target"
+}
+
+test_create_refuses_unregistered_target() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  target="$HOME_DIR/.worktrees/repo/taken"
+  mkdir -p "$target"
+  printf 'keep\n' >"$target/file.txt"
+  run_wt "$repo" taken
+  assert_status 1
+  assert_file_contains "already exists" "$STDERR" "refusal is explained"
+  assert_file_contains "keep" "$target/file.txt" "existing file is untouched"
+  assert_branch_missing "$repo" taken
+}
+
+test_create_outside_repo_errors() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" feat
+  assert_status 1
+  assert_file_contains "not inside a git repository" "$STDERR" "error mentions repository"
+  assert_file_missing "$HOME_DIR/.worktrees" "nothing is created"
+}
+
+test_create_from_linked_worktree_resolves_project() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  mkdir -p "$feat/sub"
+  other="$HOME_DIR/.worktrees/repo/other"
+  run_wt "$feat/sub" other
+  assert_status 0
+  assert_eq "cwd is the new target" "$(real "$other")" "$CWD"
+  assert_branch_exists "$repo" other
+}
+
+test_create_rejects_invalid_name() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo" "bad name"
+  assert_status 1
+  assert_file_contains "not a valid branch name" "$STDERR" "git's validation explains the failure"
+  assert_branch_missing "$repo" "bad name"
+}
+
+TEST_NAMES="$TEST_NAMES create_new_branch_from_default create_is_idempotent create_attaches_existing_branch create_tracks_remote_only_branch create_uses_default_branch_not_head create_respects_base_override create_uses_origin_head_before_local_main create_slashed_name_creates_nested_target create_goes_to_branch_checked_out_elsewhere create_refuses_unregistered_target create_outside_repo_errors create_from_linked_worktree_resolves_project create_rejects_invalid_name"
+
+# --- Removal -------------------------------------------------------------
+
+test_rm_current_goes_to_main() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  mkdir -p "$feat/sub"
+  run_wt "$feat/sub" rm
+  assert_status 0
+  assert_eq "cwd is the main worktree" "$(real "$repo")" "$CWD"
+  assert_file_missing "$feat" "worktree directory removed"
+  assert_branch_missing "$repo" feat
+  assert_not_registered "$repo" "$(real "$feat")" "registration removed"
+}
+
+test_rm_named_preserves_subdirectory_cwd() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  mkdir -p "$repo/sub"
+  run_wt "$repo/sub" rm feat
+  assert_status 0
+  assert_eq "cwd is unchanged" "$(real "$repo/sub")" "$CWD"
+  assert_file_missing "$feat" "worktree directory removed"
+  assert_branch_missing "$repo" feat
+}
+
+test_rm_path_inside_project() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  mkdir -p "$feat/sub"
+  run_wt "$repo" rm "$feat/sub"
+  assert_status 0
+  assert_file_missing "$feat" "worktree removed by subdirectory path"
+  assert_branch_missing "$repo" feat
+}
+
+test_rm_other_project_path_refused_inside_project() {
+  repo="$WORK/repo"
+  other_repo="$WORK/other-repo"
+  make_repo "$repo"
+  make_repo "$other_repo"
+  other="$WORK/other-work"
+  git -C "$other_repo" worktree add -q -b bwork "$other" main
+  run_wt "$repo" rm "$other"
+  assert_status 1
+  assert_file_contains "another project" "$STDERR" "cross-project refusal is explained"
+  assert_file_exists "$other" "other project's worktree is untouched"
+  assert_branch_exists "$other_repo" bwork
+}
+
+test_rm_other_project_path_allowed_outside_project() {
+  other_repo="$WORK/other-repo"
+  make_repo "$other_repo"
+  other="$WORK/other-work"
+  git -C "$other_repo" worktree add -q -b bwork "$other" main
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" rm "$other"
+  assert_status 0
+  assert_eq "cwd is unchanged" "$(real "$WORK/outside")" "$CWD"
+  assert_file_missing "$other" "other project's worktree removed"
+  assert_branch_missing "$other_repo" bwork
+}
+
+test_rm_name_outside_project_errors() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" rm some-name
+  assert_status 1
+  assert_file_contains "path" "$STDERR" "guidance mentions a path"
+}
+
+test_rm_no_args_outside_project_errors() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" rm
+  assert_status 1
+  assert_file_contains "path" "$STDERR" "guidance mentions a path"
+}
+
+test_rm_refuses_main() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo" rm
+  assert_status 1
+  assert_file_contains "main worktree" "$STDERR" "refusal is explained"
+  run_wt "$repo" rm main
+  assert_status 1
+  assert_file_contains "main worktree" "$STDERR" "named refusal is explained"
+  assert_file_exists "$repo/file.txt" "main worktree still exists"
+}
+
+test_rm_refuses_dirty_and_force_removes() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  printf 'dirty\n' >>"$feat/file.txt"
+  printf 'untracked\n' >"$feat/new.txt"
+  run_wt "$repo" rm feat
+  assert_status 1
+  assert_file_contains "dirty" "$STDERR" "dirtiness is explained"
+  assert_file_exists "$feat/file.txt" "worktree is untouched"
+  run_wt "$repo" rm -f feat
+  assert_status 0
+  assert_file_missing "$feat" "forced removal succeeds"
+  assert_branch_missing "$repo" feat
+}
+
+test_rm_keeps_unmerged_branch_then_force_deletes() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  printf 'work\n' >>"$feat/file.txt"
+  git -C "$feat" add file.txt
+  git -C "$feat" commit -q -m work
+  run_wt "$repo" rm feat
+  assert_status 0
+  assert_file_missing "$feat" "worktree removed"
+  assert_branch_exists "$repo" feat
+  assert_file_contains "unmerged" "$STDERR" "kept branch is explained"
+  run_wt "$repo" feat
+  assert_status 0
+  run_wt "$repo" rm -f feat
+  assert_status 0
+  assert_branch_missing "$repo" feat
+}
+
+test_rm_prunes_stale_registration() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  rm -rf "$feat"
+  run_wt "$repo" rm feat
+  assert_status 0
+  assert_not_registered "$repo" "$(real "$feat")" "stale registration pruned"
+  assert_branch_missing "$repo" feat
+}
+
+test_rm_unknown_target_lists_candidates() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  run_wt "$repo" rm nope
+  assert_status 1
+  assert_file_contains "feat" "$STDERR" "candidates are listed"
+  assert_file_exists "$feat/file.txt" "nothing was removed"
+}
+
+test_rm_detached_by_path() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  detached="$WORK/detached"
+  git -C "$repo" worktree add -q --detach "$detached" main
+  run_wt "$repo" rm "$detached"
+  assert_status 0
+  assert_file_missing "$detached" "detached worktree removed"
+}
+
+TEST_NAMES="$TEST_NAMES rm_current_goes_to_main rm_named_preserves_subdirectory_cwd rm_path_inside_project rm_other_project_path_refused_inside_project rm_other_project_path_allowed_outside_project rm_name_outside_project_errors rm_no_args_outside_project_errors rm_refuses_main rm_refuses_dirty_and_force_removes rm_keeps_unmerged_branch_then_force_deletes rm_prunes_stale_registration rm_unknown_target_lists_candidates rm_detached_by_path"
+
+# --- Surface and wrappers ------------------------------------------------
+
+test_surface_help_and_version() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" --help
+  assert_status 0
+  assert_file_contains "usage: wt" "$STDOUT" "help is printed"
+  assert_file_empty "$STDERR" "help writes nothing to stderr"
+
+  run_wt "$WORK/outside" -h
+  assert_status 0
+  assert_file_contains "usage: wt" "$STDOUT" "-h prints help"
+
+  run_wt "$WORK/outside" help
+  assert_status 0
+  assert_file_contains "usage: wt" "$STDOUT" "help subcommand prints help"
+
+  run_wt "$WORK/outside" rm -h
+  assert_status 0
+  assert_file_contains "usage: wt rm" "$STDOUT" "rm help is printed"
+
+  run_wt "$WORK/outside" --version
+  assert_status 0
+  assert_file_eq "wt 0.1.0" "$STDOUT" "version is printed"
+}
+
+test_surface_usage_errors_exit_2() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" --nope
+  assert_status 2
+  assert_file_contains "unknown option" "$STDERR" "unknown option is explained"
+
+  run_wt "$WORK/outside" ls extra
+  assert_status 2
+  assert_file_contains "takes no arguments" "$STDERR" "ls rejects arguments"
+
+  run_wt "$WORK/outside" rm --nope
+  assert_status 2
+  assert_file_contains "unknown option" "$STDERR" "rm rejects unknown options"
+
+  run_wt "$WORK/outside" rm one two
+  assert_status 2
+  assert_file_contains "unexpected argument" "$STDERR" "rm rejects extra targets"
+}
+
+test_surface_reserved_names_are_not_worktrees() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo" ls
+  assert_status 0
+  assert_branch_missing "$repo" ls
+  run_wt "$repo" help
+  assert_status 0
+  assert_branch_missing "$repo" help
+}
+
+test_surface_ls_outside_repo_errors() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" ls
+  assert_status 1
+  assert_file_contains "not inside a git repository" "$STDERR" "error mentions repository"
+}
+
+test_wrapper_listing_does_not_move() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  mkdir -p "$repo/sub"
+  run_wt "$repo/sub" ls
+  assert_status 0
+  assert_eq "cwd is unchanged" "$(real "$repo/sub")" "$CWD"
+}
+
+test_wrapper_failure_keeps_status_and_cwd() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" rm
+  assert_status 1
+  assert_eq "cwd is unchanged" "$(real "$WORK/outside")" "$CWD"
+}
+
+TEST_NAMES="$TEST_NAMES surface_help_and_version surface_usage_errors_exit_2 surface_reserved_names_are_not_worktrees surface_ls_outside_repo_errors wrapper_listing_does_not_move wrapper_failure_keeps_status_and_cwd"
+
+# --- Install -------------------------------------------------------------
+
+run_make() {
+  MAKE_OUT="$WORK/make-out"
+  MAKE_ERR="$WORK/make-err"
+  ( cd "$ROOT" && HOME="$HOME_DIR" make -s "$@" ) >"$MAKE_OUT" 2>"$MAKE_ERR"
+  MAKE_STATUS=$?
+}
+
+test_install_links_and_prints_instructions() {
+  run_make install
+  assert_eq "install exits 0" 0 "$MAKE_STATUS"
+  bin_link="$HOME_DIR/.local/bin/wt"
+  zsh_link="$HOME_DIR/.config/wt/wt.zsh"
+  bash_link="$HOME_DIR/.config/wt/wt.bash"
+  assert_file_exists "$bin_link" "executable is linked"
+  assert_file_exists "$zsh_link" "zsh wrapper is linked"
+  assert_file_exists "$bash_link" "bash wrapper is linked"
+  assert_eq "executable link target" "$(real "$ROOT")/bin/wt" "$(readlink "$bin_link")"
+  assert_file_contains 'path+=("$HOME/.local/bin")' "$MAKE_OUT" "zsh PATH line is printed"
+  assert_file_contains 'source "$HOME/.config/wt/wt.zsh"' "$MAKE_OUT" "zsh source line is printed"
+  assert_file_contains 'source "$HOME/.config/wt/wt.bash"' "$MAKE_OUT" "bash source line is printed"
+  assert_file_missing "$HOME_DIR/.zshrc" "rc file is not edited"
+}
+
+test_uninstall_removes_only_own_links() {
+  run_make install
+  run_make uninstall
+  assert_eq "uninstall exits 0" 0 "$MAKE_STATUS"
+  assert_file_missing "$HOME_DIR/.local/bin/wt" "executable link removed"
+  assert_file_missing "$HOME_DIR/.config/wt/wt.zsh" "zsh wrapper link removed"
+  assert_file_missing "$HOME_DIR/.config/wt/wt.bash" "bash wrapper link removed"
+
+  mkdir -p "$HOME_DIR/.local/bin"
+  ln -s /nonexistent/foreign "$HOME_DIR/.local/bin/wt"
+  run_make uninstall
+  assert_file_exists "$HOME_DIR/.local/bin/wt" "foreign link is preserved"
+}
+
+test_install_refuses_foreign_files() {
+  mkdir -p "$HOME_DIR/.local/bin"
+  printf 'old\n' >"$HOME_DIR/.local/bin/wt"
+  run_make install
+  if [ "$MAKE_STATUS" -eq 0 ]; then
+    test_fail "install refuses a foreign file" "nonzero status" "0"
+  fi
+  assert_file_contains "old" "$HOME_DIR/.local/bin/wt" "foreign file is untouched"
+  assert_file_contains "refusing" "$MAKE_ERR" "refusal is explained"
+}
+
+test_installed_wt_works() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_make install
+  assert_eq "install exits 0" 0 "$MAKE_STATUS"
+  BIN_DIR="$HOME_DIR/.local/bin"
+  if [ "$TEST_SHELL" = "zsh" ]; then
+    WT_WRAPPER_OVERRIDE="$HOME_DIR/.config/wt/wt.zsh"
+  else
+    WT_WRAPPER_OVERRIDE="$HOME_DIR/.config/wt/wt.bash"
+  fi
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  assert_eq "installed command goes to the target" "$(real "$target")" "$CWD"
+}
+
+TEST_NAMES="$TEST_NAMES install_links_and_prints_instructions uninstall_removes_only_own_links install_refuses_foreign_files installed_wt_works"
+
+for TEST_SHELL in $SHELLS; do
+  for name in $TEST_NAMES; do
+    should_run "$name" || continue
+    run_test "$name"
+  done
+done
+
+printf '%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

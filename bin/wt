@@ -1,0 +1,469 @@
+#!/bin/sh
+# wt - a minimal, opinionated git worktree CLI.
+set -u
+
+WT_VERSION=0.1.0
+
+die() {
+  printf 'wt: %s\n' "$*" >&2
+  exit 1
+}
+
+usage_error() {
+  printf 'wt: %s\n' "$*" >&2
+  printf "Try 'wt --help' for usage.\n" >&2
+  exit 2
+}
+
+note() {
+  printf '%s\n' "$*" >&2
+}
+
+# Resolve MAIN_ROOT, PROJECT and CUR_ROOT from the repository containing cwd.
+resolve_context() {
+  common=$(git rev-parse --git-common-dir 2>/dev/null) \
+    || die "not inside a git repository"
+
+  if [ "$(git rev-parse --is-bare-repository 2>/dev/null || true)" = "true" ]; then
+    die "bare repositories are not supported"
+  fi
+
+  case $common in
+    /*) : ;;
+    *)
+      common=$(cd "$(dirname "$common")" 2>/dev/null \
+        && printf '%s/%s' "$(pwd -P)" "$(basename "$common")") \
+        || die "cannot resolve the git directory"
+      ;;
+  esac
+
+  MAIN_ROOT=$(dirname "$common")
+  PROJECT=$(basename "$MAIN_ROOT")
+  [ -n "$PROJECT" ] || die "cannot determine the project name"
+
+  CUR_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
+}
+
+list_worktrees() {
+  raw=$(git worktree list --porcelain) \
+    || die "cannot list worktrees"
+
+  printf '%s\n' "$raw" \
+    | WT_MAIN="$MAIN_ROOT" WT_CUR="$CUR_ROOT" awk '
+        function flush(   name, key, marker) {
+          if (path == "") return
+          if (detached) name = "(detached " substr(head, 1, 12) ")"
+          else if (branch != "") name = branch
+          else name = "(unknown)"
+          if (path == ENVIRON["WT_MAIN"]) key = "0"
+          else if (detached) key = "2:" path
+          else key = "1:" name
+          marker = (path == ENVIRON["WT_CUR"]) ? "*" : " "
+          printf "%s\t%s\t%s\t%s\n", key, marker, name, path
+          path = ""; head = ""; branch = ""; detached = 0
+        }
+        $1 == "worktree" {
+          flush()
+          path = $0
+          sub(/^worktree /, "", path)
+          next
+        }
+        $1 == "HEAD" { head = $2; next }
+        $1 == "branch" {
+          branch = $2
+          sub(/^refs\/heads\//, "", branch)
+          next
+        }
+        $1 == "detached" { detached = 1; next }
+        $1 == "" { flush(); next }
+        END { flush() }
+      ' \
+    | LC_ALL=C sort \
+    | cut -f2- \
+    | WT_HOME="$HOME" awk '
+        BEGIN { home = ENVIRON["WT_HOME"]; width = 0 }
+        {
+          name = $2
+          rows[NR] = $0
+          if (length(name) > width) width = length(name)
+        }
+        END {
+          for (i = 1; i <= NR; i++) {
+            split(rows[i], f, "\t")
+            p = f[3]
+            if (p == home) p = "~"
+            else if (index(p, home "/") == 1) p = "~" substr(p, length(home) + 1)
+            printf "%s %-*s  %s\n", f[1], width, f[2], p
+          }
+        }
+      '
+}
+
+print_help() {
+  cat <<'EOF'
+usage: wt                 list worktrees for the current project
+       wt ls              same as wt
+       wt <name>          create or select a worktree and go to it
+       wt rm [<name>]     remove the current worktree, or one by name
+       wt --version       print the version
+
+Worktrees live at $HOME/.worktrees/<project>/<name>.
+
+wt <name> options:
+  --base <ref>           branch from <ref> instead of the default branch
+
+wt rm options:
+  -f, --force            remove a dirty worktree and delete its branch even if unmerged
+EOF
+}
+
+print_rm_help() {
+  cat <<'EOF'
+usage: wt rm [<name>|<path>] [-f]
+
+Remove a worktree. With no target, removes the worktree containing the
+current directory. A name must belong to the current project. A path may
+target any project's worktree when run outside a project.
+
+  -f, --force   remove a dirty worktree and delete its branch even if unmerged
+EOF
+}
+
+default_base_for() {
+  repo=$1
+  origin_head=$(git -C "$repo" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  if [ -n "$origin_head" ] && git -C "$repo" rev-parse --verify --quiet "$origin_head^{commit}" >/dev/null 2>&1; then
+    printf '%s\n' "$origin_head"
+    return 0
+  fi
+  for candidate in main master; do
+    if git -C "$repo" show-ref --verify --quiet "refs/heads/$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  printf 'HEAD\n'
+}
+
+worktree_path_for_branch() {
+  git worktree list --porcelain | awk -v want="refs/heads/$1" '
+    $1 == "worktree" { path = $0; sub(/^worktree /, "", path); next }
+    $1 == "branch" && $2 == want { print path; exit }
+  '
+}
+
+branch_for_worktree_path() {
+  repo=$1
+  want=$2
+  git -C "$repo" worktree list --porcelain | awk -v want="$want" '
+    $1 == "worktree" { path = $0; sub(/^worktree /, "", path); cur = path; next }
+    $1 == "branch" && cur == want {
+      b = $2
+      sub(/^refs\/heads\//, "", b)
+      print b
+      exit
+    }
+  '
+}
+
+same_path() {
+  [ "$1" = "$2" ] && return 0
+  [ -d "$1" ] && [ -d "$2" ] || return 1
+  [ "$(cd "$1" && pwd -P)" = "$(cd "$2" && pwd -P)" ]
+}
+
+absolute_path() {
+  case $1 in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac
+}
+
+worktree_root_for_path() {
+  p=$1
+  [ -e "$p" ] || return 1
+  if [ -d "$p" ]; then
+    dir=$p
+  else
+    dir=$(dirname "$p")
+  fi
+  git -C "$dir" rev-parse --show-toplevel 2>/dev/null
+}
+
+repo_main_for_path() {
+  p=$1
+  [ -d "$p" ] || return 1
+  common=$(git -C "$p" rev-parse --git-common-dir 2>/dev/null) || return 1
+  case $common in
+    /*) : ;;
+    *)
+      common=$(cd "$p/$(dirname "$common")" 2>/dev/null \
+        && printf '%s/%s' "$(pwd -P)" "$(basename "$common")") \
+        || return 1
+      ;;
+  esac
+  dirname "$common"
+}
+
+registered_path_match() {
+  p=${1%/}
+  [ -n "$p" ] || p=/
+  parent=$(dirname "$p")
+  if [ -d "$parent" ]; then
+    p="$(cd "$parent" && pwd -P)/$(basename "$p")"
+  fi
+  git worktree list --porcelain | awk -v want="$p" '
+    $1 == "worktree" {
+      path = $0
+      sub(/^worktree /, "", path)
+      sub(/\/+$/, "", path)
+      if (path == want) { print path; exit }
+    }
+  '
+}
+
+load_context_if_any() {
+  git rev-parse --git-common-dir >/dev/null 2>&1 || return 1
+  resolve_context
+}
+
+cmd_create() {
+  name=""
+  base=""
+
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -h|--help)
+        print_help
+        return 0
+        ;;
+      --base)
+        [ "$#" -ge 2 ] || usage_error "--base requires a value"
+        base=$2
+        shift 2
+        ;;
+      --base=*)
+        base=${1#--base=}
+        shift
+        ;;
+      -*)
+        usage_error "unknown option: $1"
+        ;;
+      *)
+        [ -z "$name" ] || usage_error "unexpected argument: $1"
+        name=$1
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "$name" ] || usage_error "missing worktree name"
+
+  case $name in
+    rm|ls|help) die "'$name' is a reserved name" ;;
+  esac
+
+  bad_name=$(git check-ref-format --branch "$name" 2>&1) \
+    || die "$bad_name"
+
+  resolve_context
+  target="$HOME/.worktrees/$PROJECT/$name"
+
+  existing=$(worktree_path_for_branch "$name")
+  if [ -n "$existing" ]; then
+    note "wt: using the existing worktree for '$name'"
+    printf '%s\n' "$existing"
+    return 0
+  fi
+
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    die "target already exists and is not a registered worktree: $target"
+  fi
+
+  if git show-ref --verify --quiet "refs/heads/$name"; then
+    output=$(git worktree add -q "$target" "$name" 2>&1) || die "$output"
+    note "wt: attached existing branch '$name'"
+  elif git show-ref --verify --quiet "refs/remotes/origin/$name"; then
+    output=$(git worktree add -q --track -b "$name" "$target" "origin/$name" 2>&1) \
+      || die "$output"
+    note "wt: created branch '$name' tracking 'origin/$name'"
+  else
+    [ -n "$base" ] || base=$(default_base_for .)
+    git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1 \
+      || die "invalid base: $base"
+    output=$(git worktree add -q --no-track -b "$name" "$target" "$base" 2>&1) \
+      || die "$output"
+    note "wt: created branch '$name' from '$base'"
+  fi
+
+  printf '%s\n' "$target"
+}
+
+cmd_rm() {
+  force=0
+  target_arg=""
+
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -h|--help)
+        print_rm_help
+        return 0
+        ;;
+      -f|--force)
+        force=1
+        shift
+        ;;
+      -*)
+        usage_error "unknown option: $1"
+        ;;
+      *)
+        [ -z "$target_arg" ] || usage_error "unexpected argument: $1"
+        target_arg=$1
+        shift
+        ;;
+    esac
+  done
+
+  have_project=0
+  MAIN_ROOT=""
+  PROJECT=""
+  CUR_ROOT=""
+  if load_context_if_any; then
+    have_project=1
+  fi
+
+  root=""
+  if [ -z "$target_arg" ]; then
+    if [ "$have_project" -eq 0 ]; then
+      die "outside a git repository, wt rm needs a path"
+    fi
+    [ -n "$CUR_ROOT" ] || die "cannot determine the current worktree"
+    root=$CUR_ROOT
+  elif [ "$have_project" -eq 1 ]; then
+    root=$(worktree_path_for_branch "$target_arg")
+    if [ -z "$root" ]; then
+      root=$(worktree_root_for_path "$target_arg" 2>/dev/null || true)
+      if [ -z "$root" ]; then
+        root=$(registered_path_match "$(absolute_path "$target_arg")")
+      fi
+      if [ -n "$root" ]; then
+        other_main=$(repo_main_for_path "$root" 2>/dev/null || true)
+        if [ -n "$other_main" ] && ! same_path "$other_main" "$MAIN_ROOT"; then
+          die "refusing to remove a worktree from another project; run from outside a project to remove it by path"
+        fi
+      fi
+    fi
+    if [ -z "$root" ]; then
+      note "wt: no worktree matches '$target_arg'"
+      note "known worktrees:"
+      list_worktrees | sed 's/^/  /' >&2
+      exit 1
+    fi
+  else
+    root=$(worktree_root_for_path "$target_arg" 2>/dev/null || true)
+    [ -n "$root" ] || die "not a registered worktree path: $target_arg"
+  fi
+
+  if [ "$have_project" -eq 1 ]; then
+    target_main=$MAIN_ROOT
+  else
+    target_main=$(repo_main_for_path "$root" 2>/dev/null) \
+      || die "cannot resolve the worktree's project"
+  fi
+
+  if same_path "$root" "$target_main"; then
+    die "cannot remove the main worktree"
+  fi
+
+  branch=$(branch_for_worktree_path "$target_main" "$root")
+  was_current=0
+  if [ -n "$CUR_ROOT" ] && same_path "$root" "$CUR_ROOT"; then
+    was_current=1
+  fi
+
+  if [ -d "$root" ]; then
+    status_out=$(git -C "$root" status --porcelain 2>/dev/null) \
+      || die "cannot inspect worktree: $root"
+    if [ -n "$status_out" ] && [ "$force" -eq 0 ]; then
+      die "worktree is dirty; use -f to remove it: $root"
+    fi
+  fi
+
+  if [ ! -d "$root" ]; then
+    git -C "$target_main" worktree prune >/dev/null 2>&1 \
+      || die "failed to prune stale worktree: $root"
+    note "wt: pruned stale worktree '$root'"
+  else
+    if [ "$force" -eq 1 ]; then
+      output=$(git -C "$target_main" worktree remove --force --force "$root" 2>&1) \
+        || die "$output"
+    else
+      output=$(git -C "$target_main" worktree remove "$root" 2>&1) \
+        || die "$output"
+    fi
+    note "wt: removed worktree '$root'"
+  fi
+
+  if [ -n "$branch" ]; then
+    if [ "$force" -eq 1 ]; then
+      if git -C "$target_main" branch -D "$branch" >/dev/null 2>&1; then
+        note "wt: deleted branch '$branch'"
+      else
+        note "wt: kept branch '$branch' (could not delete)"
+      fi
+    else
+      base=$(default_base_for "$target_main")
+      if git -C "$target_main" merge-base --is-ancestor "refs/heads/$branch" "$base" >/dev/null 2>&1; then
+        if git -C "$target_main" branch -D "$branch" >/dev/null 2>&1; then
+          note "wt: deleted merged branch '$branch'"
+        else
+          note "wt: kept branch '$branch' (could not delete)"
+        fi
+      else
+        note "wt: kept unmerged branch '$branch'"
+      fi
+    fi
+  fi
+
+  if [ "$was_current" -eq 1 ]; then
+    printf '%s\n' "$target_main"
+  fi
+  return 0
+}
+
+main() {
+  [ -n "${HOME:-}" ] || die "HOME is not set"
+
+  if [ "$#" -eq 0 ]; then
+    resolve_context
+    list_worktrees
+    return 0
+  fi
+
+  case $1 in
+    -h|--help|help)
+      print_help
+      ;;
+    --version)
+      printf 'wt %s\n' "$WT_VERSION"
+      ;;
+    ls)
+      shift
+      [ "$#" -eq 0 ] || usage_error "wt ls takes no arguments"
+      resolve_context
+      list_worktrees
+      ;;
+    rm)
+      shift
+      cmd_rm "$@"
+      ;;
+    -*)
+      usage_error "unknown option: $1"
+      ;;
+    *)
+      cmd_create "$@"
+      ;;
+  esac
+}
+
+main "$@"
