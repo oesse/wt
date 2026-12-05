@@ -518,6 +518,353 @@ test_create_rejects_invalid_name() {
 
 TEST_NAMES="$TEST_NAMES create_new_branch_from_default create_is_idempotent create_attaches_existing_branch create_tracks_remote_only_branch create_uses_default_branch_not_head create_respects_base_override create_uses_origin_head_before_local_main create_slashed_name_creates_nested_target create_goes_to_branch_checked_out_elsewhere create_refuses_unregistered_target create_reports_target_registered_on_another_branch create_does_not_fetch create_outside_repo_errors create_from_linked_worktree_resolves_project create_rejects_invalid_name"
 
+# --- Init script ---------------------------------------------------------
+
+init_script() {
+  repo=$1
+  dir="$HOME_DIR/.worktrees/$(basename "$repo")"
+  mkdir -p "$dir"
+  cat >"$dir/.init"
+  chmod +x "$dir/.init"
+}
+
+test_init_runs_on_create() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+{
+  printf 'cwd=%s\n' "$PWD"
+  printf 'worktree=%s\n' "$WT_WORKTREE"
+  printf 'main=%s\n' "$WT_MAIN_WORKTREE"
+  printf 'project=%s\n' "$WT_PROJECT"
+  printf 'name=%s\n' "${WT_NAME-<unset>}"
+  printf 'target=%s\n' "${WT_TARGET-<unset>}"
+} >"$WT_WORKTREE/init-env"
+printf 'hook stdout\n'
+printf 'hook stderr\n' >&2
+SH
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  assert_eq "cwd is the target" "$(real "$target")" "$CWD"
+  assert_file_exists "$target/init-env" "init script ran in the new worktree"
+  assert_file_contains "cwd=$(real "$target")" "$target/init-env" "cwd is the worktree root"
+  assert_file_contains "worktree=$(real "$target")" "$target/init-env" "WT_WORKTREE is set"
+  assert_file_contains "main=$(real "$repo")" "$target/init-env" "WT_MAIN_WORKTREE is set"
+  assert_file_contains "project=repo" "$target/init-env" "WT_PROJECT is set"
+  assert_file_contains "name=feat" "$target/init-env" "WT_NAME is set"
+  assert_file_contains "target=<unset>" "$target/init-env" "WT_TARGET is not set"
+  assert_file_contains "running init script" "$STDERR" "automatic run is reported"
+  assert_file_empty "$STDOUT" "the wrapper consumes the target path"
+  assert_file_contains "hook stdout" "$STDERR" "hook stdout goes to stderr"
+  assert_file_contains "hook stderr" "$STDERR" "hook stderr is visible"
+}
+
+test_init_missing_is_skipped() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo" feat
+  assert_status 0
+  if grep -Fq "init script" "$STDERR" 2>/dev/null; then
+    test_fail "missing init script is not mentioned" "no init message" "$(cat "$STDERR")"
+  fi
+}
+
+test_init_failure_keeps_worktree_and_goes() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf 'partial\n' >"$WT_WORKTREE/partial"
+exit 7
+SH
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 3
+  assert_eq "cwd is the target" "$(real "$target")" "$CWD"
+  assert_file_exists "$target/partial" "partial work is kept"
+  assert_registered "$repo" "$(real "$target")" "worktree is still registered"
+  assert_branch_exists "$repo" feat "branch is kept"
+  assert_file_contains "init script failed" "$STDERR" "failure is reported"
+  assert_file_contains "exit 7" "$STDERR" "script status is reported"
+  assert_file_contains "$(real "$target")" "$STDERR" "left worktree is named"
+  assert_file_contains "wt --init" "$STDERR" "recovery is suggested"
+  assert_file_empty "$STDOUT" "the wrapper consumes the target path"
+}
+
+test_init_not_executable_fails_create() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  dir="$HOME_DIR/.worktrees/repo"
+  mkdir -p "$dir"
+  printf '#!/bin/sh\n' >"$dir/.init"
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 3
+  assert_eq "cwd is the target" "$(real "$target")" "$CWD"
+  assert_file_contains "not executable" "$STDERR" "invalid script is explained"
+  assert_registered "$repo" "$(real "$target")" "worktree is still registered"
+}
+
+test_init_flag_reruns_in_linked_worktree() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf 'cwd=%s name=%s\n' "$PWD" "${WT_NAME-<unset>}" >>"$HOME/init-runs"
+SH
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  mkdir -p "$target/sub"
+  run_wt "$target/sub" --init
+  assert_status 0
+  assert_eq "cwd is unchanged" "$(real "$target/sub")" "$CWD"
+  assert_file_empty "$STDOUT" "--init writes nothing to stdout"
+  assert_eq "script ran twice" 2 "$(grep -c . "$HOME_DIR/init-runs")"
+  assert_eq "second run is in the worktree root" \
+    "cwd=$(real "$target") name=feat" "$(sed -n '2p' "$HOME_DIR/init-runs")"
+}
+
+test_init_flag_works_in_main() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf 'cwd=%s name=%s\n' "$PWD" "${WT_NAME-<unset>}" >"$HOME/init-main"
+SH
+  run_wt "$repo" --init
+  assert_status 0
+  assert_eq "cwd is unchanged" "$(real "$repo")" "$CWD"
+  assert_file_eq "cwd=$(real "$repo") name=<unset>" "$HOME_DIR/init-main" \
+    "main worktree has no Name"
+}
+
+test_init_flag_works_in_manual_worktree() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  manual="$WORK/manual"
+  git -C "$repo" worktree add -q -b manual "$manual" main
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf 'cwd=%s name=%s\n' "$PWD" "${WT_NAME-<unset>}" >"$HOME/init-manual"
+SH
+  run_wt "$manual" --init
+  assert_status 0
+  assert_eq "cwd is unchanged" "$(real "$manual")" "$CWD"
+  assert_file_eq "cwd=$(real "$manual") name=<unset>" "$HOME_DIR/init-manual" \
+    "manual worktree has no Name"
+}
+
+test_init_flag_detached_has_no_name() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  detached="$WORK/detached"
+  git -C "$repo" worktree add -q --detach "$detached" main
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf '%s\n' "${WT_NAME-<unset>}" >"$WT_WORKTREE/init-name"
+SH
+  run_wt "$detached" --init
+  assert_status 0
+  assert_file_eq "<unset>" "$detached/init-name" "detached worktree has no Name"
+}
+
+test_init_flag_missing_errors() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo" --init
+  assert_status 1
+  assert_file_contains "no init script" "$STDERR" "missing script is reported"
+  assert_file_contains ".worktrees/repo/.init" "$STDERR" "expected path is named"
+}
+
+test_init_flag_not_executable_errors() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  dir="$HOME_DIR/.worktrees/repo"
+  mkdir -p "$dir"
+  printf '#!/bin/sh\n' >"$dir/.init"
+  run_wt "$repo" --init
+  assert_status 1
+  assert_file_contains "not executable" "$STDERR" "invalid script is explained"
+}
+
+test_init_flag_rejects_arguments() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo" --init extra
+  assert_status 2
+  assert_file_contains "takes no arguments" "$STDERR" "extra arguments are rejected"
+}
+
+test_init_flag_outside_repo_errors() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" --init
+  assert_status 1
+  assert_file_contains "not inside a git repository" "$STDERR" "repository is required"
+}
+
+test_init_flag_failure_exits_one() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf 'nope\n' >&2
+exit 4
+SH
+  run_wt "$repo" --init
+  assert_status 1
+  assert_eq "cwd is unchanged" "$(real "$repo")" "$CWD"
+  assert_file_empty "$STDOUT" "--init writes nothing to stdout"
+  assert_file_contains "init script failed" "$STDERR" "failure is reported"
+  assert_file_contains "exit 4" "$STDERR" "script status is reported"
+  assert_file_contains "nope" "$STDERR" "script stderr is visible"
+}
+
+test_init_flag_retries_after_creation_failure() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+[ -f "$WT_WORKTREE/fixed" ] || exit 5
+printf 'retried\n' >"$WT_WORKTREE/retried"
+SH
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 3
+  printf 'ok\n' >"$target/fixed"
+  run_wt "$target" --init
+  assert_status 0
+  assert_file_exists "$target/retried" "retry completes the setup"
+}
+
+test_init_runs_on_attached_branch() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" branch existing main
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf '%s\n' "${WT_NAME-<unset>}" >"$WT_WORKTREE/init-name"
+SH
+  target="$HOME_DIR/.worktrees/repo/existing"
+  run_wt "$repo" existing
+  assert_status 0
+  assert_file_eq "existing" "$target/init-name" "attached branch is initialized"
+}
+
+test_init_runs_on_remote_branch() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  add_origin "$repo"
+  git -C "$repo" push -q origin main:remote-only
+  git -C "$repo" branch -D remote-only >/dev/null 2>&1 || true
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf '%s\n' "${WT_NAME-<unset>}" >"$WT_WORKTREE/init-name"
+SH
+  target="$HOME_DIR/.worktrees/repo/remote-only"
+  run_wt "$repo" remote-only
+  assert_status 0
+  assert_file_eq "remote-only" "$target/init-name" "remote branch is initialized"
+}
+
+test_init_no_run_on_existing_selection() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf 'run\n' >>"$HOME/init-runs"
+SH
+  run_wt "$repo" feat
+  assert_status 0
+  run_wt "$repo" feat
+  assert_status 0
+  assert_eq "init runs once" 1 "$(grep -c . "$HOME_DIR/init-runs")"
+}
+
+test_init_output_protocol() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+printf 'hook stdout\n'
+printf 'hook stderr\n' >&2
+SH
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_shell_script "$TEST_SHELL" "$repo" 'command wt feat'
+  assert_eq "direct command exits 0" 0 "$SHELL_STATUS"
+  assert_eq "stdout is only the target" "$(real "$target")" "$SHELL_OUTPUT"
+  assert_file_contains "hook stdout" "$SHELL_ERR" "hook stdout is on stderr"
+  assert_file_contains "hook stderr" "$SHELL_ERR" "hook stderr is visible"
+  if printf '%s' "$SHELL_OUTPUT" | grep -Fq "hook"; then
+    test_fail "hook output never reaches stdout" "only $target" "$SHELL_OUTPUT"
+  fi
+}
+
+test_init_branch_named_init_still_works() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  target="$HOME_DIR/.worktrees/repo/init"
+  run_wt "$repo" init
+  assert_status 0
+  assert_eq "cwd is the init worktree" "$(real "$target")" "$CWD"
+  assert_branch_exists "$repo" init "init is a normal Name"
+  assert_registered "$repo" "$(real "$target")"
+}
+
+test_init_rm_keeps_script() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+exit 0
+SH
+  run_wt "$repo" feat
+  assert_status 0
+  run_wt "$repo" rm feat
+  assert_status 0
+  assert_file_exists "$HOME_DIR/.worktrees/repo/.init" "init script survives rm"
+}
+
+test_init_completion_includes_flag_and_branch() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" branch init main
+  run_wt "$repo" --complete name
+  assert_status 0
+  assert_line "--init" "$STDOUT" "--init is offered"
+  assert_line "init" "$STDOUT" "init is still offered as a Name"
+  assert_line_count "init" "$STDOUT" 1 "init is not duplicated"
+}
+
+test_init_help_mentions_flag() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" --help
+  assert_status 0
+  assert_file_contains "--init" "$STDOUT" "help mentions --init"
+}
+
+test_init_runs_with_stdin_closed() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  init_script "$repo" <<'SH'
+#!/bin/sh
+if read line; then
+  printf 'input\n' >"$WT_WORKTREE/stdin-state"
+else
+  printf 'eof\n' >"$WT_WORKTREE/stdin-state"
+fi
+SH
+  target="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  assert_status 0
+  assert_file_eq "eof" "$target/stdin-state" "stdin is /dev/null"
+}
+
+TEST_NAMES="$TEST_NAMES init_runs_on_create init_missing_is_skipped init_failure_keeps_worktree_and_goes init_not_executable_fails_create init_flag_reruns_in_linked_worktree init_flag_works_in_main init_flag_works_in_manual_worktree init_flag_detached_has_no_name init_flag_missing_errors init_flag_not_executable_errors init_flag_rejects_arguments init_flag_outside_repo_errors init_flag_failure_exits_one init_flag_retries_after_creation_failure init_runs_on_attached_branch init_runs_on_remote_branch init_no_run_on_existing_selection init_output_protocol init_branch_named_init_still_works init_rm_keeps_script init_completion_includes_flag_and_branch init_help_mentions_flag init_runs_with_stdin_closed"
+
 # --- Completion ----------------------------------------------------------
 
 test_complete_name_lists_branches_and_commands() {
@@ -917,7 +1264,7 @@ test_surface_help_and_version() {
 
   run_wt "$WORK/outside" --version
   assert_status 0
-  assert_file_eq "wt 0.2.0" "$STDOUT" "version is printed"
+  assert_file_eq "wt 0.3.0" "$STDOUT" "version is printed"
   assert_eq "cwd unchanged after version" "$(real "$WORK/outside")" "$CWD"
 }
 

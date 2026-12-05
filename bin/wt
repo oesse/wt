@@ -2,7 +2,7 @@
 # wt - a minimal, opinionated git worktree CLI.
 set -u
 
-WT_VERSION=0.2.0
+WT_VERSION=0.3.0
 
 die() {
   printf 'wt: %s\n' "$*" >&2
@@ -127,9 +127,11 @@ usage: wt                 list worktrees for the current project
        wt ls              same as wt
        wt <name>          create or select a worktree and go to it
        wt rm [<name>|<path>] [-f]
+       wt --init          re-run the project's init script in this worktree
        wt --version       print the version
 
 Worktrees live at $HOME/.worktrees/<project>/<name>.
+The init script is $HOME/.worktrees/<project>/.init.
 
 wt <name> options:
   --base <ref>           branch from <ref> instead of the default branch
@@ -175,7 +177,7 @@ worktree_path_for_branch() {
 # Emit completion candidates for the shell adapters. The adapters filter by
 # the current word; these functions return the whole set for the position.
 complete_static_name() {
-  printf '%s\n' ls rm help -h --help --version --base
+  printf '%s\n' ls rm help -h --help --version --base --init
 }
 
 complete_static_rm() {
@@ -311,6 +313,42 @@ load_context_if_any() {
   resolve_context
 }
 
+init_script_path() {
+  printf '%s/.worktrees/%s/.init\n' "$HOME" "$PROJECT"
+}
+
+# Run the project's init script in a worktree. Returns the script's status,
+# or 0 when no script exists. Prints a clear diagnostic for an invalid script.
+run_init_script() {
+  root=$1
+  name=${2-}
+  announce=${3:-0}
+  hook=$(init_script_path)
+
+  if [ ! -e "$hook" ] && [ ! -L "$hook" ]; then
+    return 0
+  fi
+  if [ ! -f "$hook" ] || [ ! -x "$hook" ]; then
+    note "wt: init script is not executable: $hook"
+    return 1
+  fi
+
+  [ "$announce" -eq 0 ] || note "wt: running init script"
+  (
+    cd "$root" || exit 1
+    unset WT_NAME WT_TARGET
+    WT_WORKTREE=$root
+    WT_MAIN_WORKTREE=$MAIN_WORKTREE
+    WT_PROJECT=$PROJECT
+    export WT_WORKTREE WT_MAIN_WORKTREE WT_PROJECT
+    if [ -n "$name" ]; then
+      WT_NAME=$name
+      export WT_NAME
+    fi
+    exec "$hook"
+  ) 1>&2 </dev/null
+}
+
 cmd_create() {
   name=""
   base=""
@@ -384,7 +422,47 @@ cmd_create() {
     note "wt: created branch '$name' from '$base'"
   fi
 
+  run_init_script "$target" "$name" 1
+  init_status=$?
+  if [ "$init_status" -ne 0 ]; then
+    note "wt: init script failed (exit $init_status): $(init_script_path)"
+    note "wt: worktree left at $target"
+    note "wt: fix the script, then run 'wt --init' from the worktree"
+    printf '%s\n' "$target"
+    exit 3
+  fi
+
   printf '%s\n' "$target"
+}
+
+# Print the current worktree's Name when it is the Target for its branch.
+current_name() {
+  [ -n "${CURRENT_WORKTREE:-}" ] || return 0
+  branch=$(git -C "$CURRENT_WORKTREE" symbolic-ref --quiet --short HEAD 2>/dev/null) || return 0
+  [ -n "$branch" ] || return 0
+  target="$HOME/.worktrees/$PROJECT/$branch"
+  same_path "$CURRENT_WORKTREE" "$target" || return 0
+  printf '%s\n' "$branch"
+}
+
+cmd_init() {
+  [ "$#" -eq 0 ] || usage_error "wt --init takes no arguments"
+
+  resolve_context
+  [ -n "$CURRENT_WORKTREE" ] || die "cannot determine the current worktree"
+
+  hook=$(init_script_path)
+  if [ ! -e "$hook" ] && [ ! -L "$hook" ]; then
+    die "no init script at $hook"
+  fi
+  if [ ! -f "$hook" ] || [ ! -x "$hook" ]; then
+    die "init script is not executable: $hook"
+  fi
+
+  name=$(current_name)
+  run_init_script "$CURRENT_WORKTREE" "$name" 0
+  init_status=$?
+  [ "$init_status" -eq 0 ] || die "init script failed (exit $init_status): $hook"
 }
 
 cmd_rm() {
@@ -536,6 +614,10 @@ main() {
     --complete)
       shift
       cmd_complete "$@"
+      ;;
+    --init)
+      shift
+      cmd_init "$@"
       ;;
     --version)
       printf 'wt %s\n' "$WT_VERSION"

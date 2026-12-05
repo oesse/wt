@@ -28,6 +28,10 @@ _Avoid_: slug, id, alias
 The directory `$HOME/.worktrees/<project>/<name>` where a **Linked worktree** for a **Name** lives.
 _Avoid_: path template, worktree root
 
+**Init script**:
+An executable at `$HOME/.worktrees/<project>/.init` that `wt` runs in each newly created **Linked worktree**, and on demand with `wt --init` in the current **Worktree**.
+_Avoid_: init hook, setup script, bootstrap script
+
 **Go**:
 Leave the invoking shell inside a chosen **Worktree**.
 _Avoid_: enter, switch, cd

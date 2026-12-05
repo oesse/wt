@@ -4,9 +4,10 @@ A minimal, opinionated command-line wrapper around git's worktree feature.
 
 - `wt` lists the current project's worktrees.
 - `wt <name>` creates a worktree for that branch when needed and takes you there.
+- `wt --init` re-runs the project's init script in the current worktree.
 - `wt rm` removes the worktree you are in (or one you name).
 
-Every linked worktree lives at `$HOME/.worktrees/<project>/<name>`, where `<project>` is the basename of the main worktree's directory. Git remains the only record of which worktrees exist; `wt` keeps no registry and no configuration.
+Every linked worktree lives at `$HOME/.worktrees/<project>/<name>`, where `<project>` is the basename of the main worktree's directory. Git remains the only record of which worktrees exist; `wt` keeps no registry. The only optional configuration is a per-project init script, described below.
 
 ## Install
 
@@ -41,6 +42,7 @@ wt                    # list this project's worktrees, current one marked
 wt ls                 # same
 wt feature/login      # create or select the worktree, then go there
 wt feature/login --base main
+wt --init             # re-run the init script in the current worktree
 wt rm                 # remove the worktree you are in, then go to the main worktree
 wt rm feature/login   # remove by name
 wt rm /path/to/tree   # remove by path inside this project
@@ -49,12 +51,40 @@ wt rm -f feature/login
 
 Outside a repository, `wt` and `wt ls` error; `wt rm` accepts a path so it can target any project's worktree. Inside a repository, a removal path must belong to the current project.
 
+## Init script
+
+A new worktree only contains tracked files. To set up gitignored files (for example `.env`) or any other per-worktree state, create an executable at `$HOME/.worktrees/<project>/.init`:
+
+```sh
+mkdir -p "$HOME/.worktrees/myproject"
+cat >"$HOME/.worktrees/myproject/.init" <<'EOF'
+#!/bin/sh
+cp "$WT_MAIN_WORKTREE/.env" "$WT_WORKTREE/.env"
+EOF
+chmod +x "$HOME/.worktrees/myproject/.init"
+```
+
+`wt` runs the script automatically after creating any linked worktree. It does not run when `wt <name>` selects a worktree that already exists. Run it again with `wt --init` in the worktree, including the main worktree.
+
+The script runs with its working directory at the worktree root, stdin closed, and stdout redirected to stderr so it cannot interfere with the path `wt` prints for the shell wrapper. It receives:
+
+- `WT_WORKTREE` — the worktree being initialized
+- `WT_MAIN_WORKTREE` — the main worktree
+- `WT_PROJECT` — the project name
+- `WT_NAME` — the worktree name, when it has one (unset for the main worktree or a worktree outside the target layout)
+
+The script is never read from the repository or the branch. It is the user's own preference, so it can stay private and gitignored.
+
+If the script fails during creation, the worktree is left in place and `wt` still takes you there. The failure is reported on stderr and `wt` exits 3; fix the script and run `wt --init`. A failed `wt --init` exits 1.
+
 ## Completion
 
 Sourcing the wrapper also enables completion:
 
-- `wt <TAB>` completes existing branch names and the `wt` subcommands.
+- `wt <TAB>` completes existing branch names, the `wt` subcommands, and `--init`.
 - `wt rm <TAB>` completes the Names of this project's linked worktrees.
+
+`init` remains an ordinary branch name; completion offers it alongside the `--init` flag.
 
 For zsh, source `wt.zsh` after `compinit` has run. Bash needs no extra setup.
 
@@ -66,9 +96,11 @@ For zsh, source `wt.zsh` after `compinit` has run. Bash needs no extra setup.
 - `wt rm` refuses a dirty worktree unless `-f` is given. It deletes the branch when merged into the default branch, and keeps an unmerged branch unless `-f` is given.
 - The main worktree is never removed. A stale registration whose directory vanished is pruned when removing it by name from inside its project; from outside a project there is no repository to infer from a missing path.
 - Slashes in a name create nested targets: `feature/x` → `~/.worktrees/<project>/feature/x`.
+- After creating a linked worktree, `wt` runs `$HOME/.worktrees/<project>/.init` if it exists. A missing script is skipped silently.
+- If the init script fails during creation, the worktree is kept, `wt` exits 3, and the shell wrapper still takes you there. `wt --init` re-runs it.
 - `rm`, `ls`, and `help` are reserved names.
 
-The executable alone cannot change your shell's directory; it prints the chosen directory on stdout. The shell wrappers consume that and `cd` for you. Scripts that do not want to move can use `command wt`.
+The executable alone cannot change your shell's directory; it prints the chosen directory on stdout. The shell wrappers `cd` when that path is a directory and the executable exits 0 or 3, then return the same status. Scripts that do not want to move can use `command wt`.
 
 ## Design
 
