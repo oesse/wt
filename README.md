@@ -66,16 +66,25 @@ chmod +x "$HOME/.worktrees/myproject/.init"
 
 `wt` runs the script automatically after creating any linked worktree. It does not run when `wt <name>` selects a worktree that already exists. Run it again with `wt --init` in the worktree, including the main worktree.
 
-The script runs with its working directory at the worktree root, stdin closed, and stdout redirected to stderr so it cannot interfere with the path `wt` prints for the shell wrapper. It receives:
+The script runs as you, so only use an init script you trust.
+
+The script runs with its working directory at the worktree root, stdin from `/dev/null`, and stdout redirected to stderr so it cannot interfere with the path `wt` prints for the shell wrapper. It receives:
 
 - `WT_WORKTREE` — the worktree being initialized
 - `WT_MAIN_WORKTREE` — the main worktree
 - `WT_PROJECT` — the project name
 - `WT_NAME` — the worktree name, when it has one (unset for the main worktree or a worktree outside the target layout)
 
-The script is never read from the repository or the branch. It is the user's own preference, so it can stay private and gitignored.
+The script is not distributed with the repository; each user creates and maintains their own. It is never read from the repository or the branch, so it can stay private and outside version control.
 
 If the script fails during creation, the worktree is left in place and `wt` still takes you there. The failure is reported on stderr and `wt` exits 3; fix the script and run `wt --init`. A failed `wt --init` exits 1.
+
+Around the init script, `wt` uses these statuses:
+
+- `0` — success, including creation when no script exists
+- `1` — a failed `wt --init`, or a missing or non-executable script for `wt --init`
+- `2` — usage error
+- `3` — the worktree was created but the init script failed; the wrapper still moves there
 
 ## Completion
 
@@ -104,4 +113,4 @@ The executable alone cannot change your shell's directory; it prints the chosen 
 
 ## Design
 
-`GLOSSARY.md` defines the project vocabulary, `docs/adr/` records load-bearing decisions, `.scratch/wt-cli/spec.md` holds the local spec, and `.scratch/completion/spec.md` covers completion.
+`GLOSSARY.md` defines the project vocabulary, `docs/adr/` records load-bearing decisions, `.scratch/wt-cli/spec.md` holds the local spec, `.scratch/completion/spec.md` covers completion, and `.scratch/init-hook/spec.md` covers the init script.

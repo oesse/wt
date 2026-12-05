@@ -541,8 +541,6 @@ test_init_runs_on_create() {
   printf 'name=%s\n' "${WT_NAME-<unset>}"
   printf 'target=%s\n' "${WT_TARGET-<unset>}"
 } >"$WT_WORKTREE/init-env"
-printf 'hook stdout\n'
-printf 'hook stderr\n' >&2
 SH
   target="$HOME_DIR/.worktrees/repo/feat"
   run_wt "$repo" feat
@@ -557,8 +555,6 @@ SH
   assert_file_contains "target=<unset>" "$target/init-env" "WT_TARGET is not set"
   assert_file_contains "running init script" "$STDERR" "automatic run is reported"
   assert_file_empty "$STDOUT" "the wrapper consumes the target path"
-  assert_file_contains "hook stdout" "$STDERR" "hook stdout goes to stderr"
-  assert_file_contains "hook stderr" "$STDERR" "hook stderr is visible"
 }
 
 test_init_missing_is_skipped() {
@@ -704,6 +700,10 @@ test_init_flag_outside_repo_errors() {
   run_wt "$WORK/outside" --init
   assert_status 1
   assert_file_contains "not inside a git repository" "$STDERR" "repository is required"
+
+  run_wt "$WORK/outside" --init extra
+  assert_status 1
+  assert_file_contains "not inside a git repository" "$STDERR" "repository check precedes usage"
 }
 
 test_init_flag_failure_exits_one() {
@@ -789,17 +789,17 @@ test_init_output_protocol() {
   make_repo "$repo"
   init_script "$repo" <<'SH'
 #!/bin/sh
-printf 'hook stdout\n'
-printf 'hook stderr\n' >&2
+printf 'script stdout\n'
+printf 'script stderr\n' >&2
 SH
   target="$HOME_DIR/.worktrees/repo/feat"
   run_shell_script "$TEST_SHELL" "$repo" 'command wt feat'
   assert_eq "direct command exits 0" 0 "$SHELL_STATUS"
   assert_eq "stdout is only the target" "$(real "$target")" "$SHELL_OUTPUT"
-  assert_file_contains "hook stdout" "$SHELL_ERR" "hook stdout is on stderr"
-  assert_file_contains "hook stderr" "$SHELL_ERR" "hook stderr is visible"
-  if printf '%s' "$SHELL_OUTPUT" | grep -Fq "hook"; then
-    test_fail "hook output never reaches stdout" "only $target" "$SHELL_OUTPUT"
+  assert_file_contains "script stdout" "$SHELL_ERR" "script stdout is on stderr"
+  assert_file_contains "script stderr" "$SHELL_ERR" "script stderr is visible"
+  if printf '%s' "$SHELL_OUTPUT" | grep -Fq "script"; then
+    test_fail "script output never reaches stdout" "only $target" "$SHELL_OUTPUT"
   fi
 }
 

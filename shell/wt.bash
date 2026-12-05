@@ -5,7 +5,7 @@ wt() {
   rc=$?
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then
     if [ -n "$out" ] && [ -d "$out" ]; then
-      builtin cd -- "$out" || return $?
+      builtin cd -- "$out" || :
       return "$rc"
     fi
   fi

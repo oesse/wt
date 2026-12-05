@@ -313,27 +313,39 @@ load_context_if_any() {
   resolve_context
 }
 
-init_script_path() {
-  printf '%s/.worktrees/%s/.init\n' "$HOME" "$PROJECT"
+project_dir() {
+  printf '%s/.worktrees/%s\n' "$HOME" "$PROJECT"
 }
 
-# Run the project's init script in a worktree. Returns the script's status,
-# or 0 when no script exists. Prints a clear diagnostic for an invalid script.
+target_path() {
+  printf '%s/%s\n' "$(project_dir)" "$1"
+}
+
+init_script_path() {
+  printf '%s/.init\n' "$(project_dir)"
+}
+
+# Set INIT_SCRIPT to the project's runnable init script. On failure, set
+# INIT_SCRIPT_ERROR and return 1 for missing, 2 for invalid.
+resolve_init_script() {
+  INIT_SCRIPT=$(init_script_path)
+  INIT_SCRIPT_ERROR=""
+
+  if [ ! -e "$INIT_SCRIPT" ] && [ ! -L "$INIT_SCRIPT" ]; then
+    INIT_SCRIPT_ERROR="no init script at $INIT_SCRIPT"
+    return 1
+  fi
+  if [ ! -f "$INIT_SCRIPT" ] || [ ! -x "$INIT_SCRIPT" ]; then
+    INIT_SCRIPT_ERROR="init script is not executable: $INIT_SCRIPT"
+    return 2
+  fi
+  return 0
+}
+
+# Run the resolved init script in a worktree and return its status.
 run_init_script() {
   root=$1
   name=${2-}
-  announce=${3:-0}
-  hook=$(init_script_path)
-
-  if [ ! -e "$hook" ] && [ ! -L "$hook" ]; then
-    return 0
-  fi
-  if [ ! -f "$hook" ] || [ ! -x "$hook" ]; then
-    note "wt: init script is not executable: $hook"
-    return 1
-  fi
-
-  [ "$announce" -eq 0 ] || note "wt: running init script"
   (
     cd "$root" || exit 1
     unset WT_NAME WT_TARGET
@@ -345,8 +357,15 @@ run_init_script() {
       WT_NAME=$name
       export WT_NAME
     fi
-    exec "$hook"
+    exec "$INIT_SCRIPT"
   ) 1>&2 </dev/null
+}
+
+fail_after_init() {
+  note "wt: worktree left at $1"
+  note "wt: fix the script, then run 'wt --init' from the worktree"
+  printf '%s\n' "$1"
+  exit 3
 }
 
 cmd_create() {
@@ -381,7 +400,7 @@ cmd_create() {
     || die "$bad_name"
 
   resolve_context
-  target="$HOME/.worktrees/$PROJECT/$name"
+  target=$(target_path "$name")
 
   existing=$(worktree_path_for_branch "$name")
   if [ -n "$existing" ]; then
@@ -422,14 +441,19 @@ cmd_create() {
     note "wt: created branch '$name' from '$base'"
   fi
 
-  run_init_script "$target" "$name" 1
-  init_status=$?
-  if [ "$init_status" -ne 0 ]; then
-    note "wt: init script failed (exit $init_status): $(init_script_path)"
-    note "wt: worktree left at $target"
-    note "wt: fix the script, then run 'wt --init' from the worktree"
-    printf '%s\n' "$target"
-    exit 3
+  resolve_init_script
+  init_kind=$?
+  if [ "$init_kind" -eq 0 ]; then
+    note "wt: running init script"
+    run_init_script "$target" "$name"
+    init_status=$?
+    if [ "$init_status" -ne 0 ]; then
+      note "wt: init script failed (exit $init_status): $INIT_SCRIPT"
+      fail_after_init "$target"
+    fi
+  elif [ "$init_kind" -eq 2 ]; then
+    note "wt: $INIT_SCRIPT_ERROR"
+    fail_after_init "$target"
   fi
 
   printf '%s\n' "$target"
@@ -438,31 +462,25 @@ cmd_create() {
 # Print the current worktree's Name when it is the Target for its branch.
 current_name() {
   [ -n "${CURRENT_WORKTREE:-}" ] || return 0
-  branch=$(git -C "$CURRENT_WORKTREE" symbolic-ref --quiet --short HEAD 2>/dev/null) || return 0
+  branch=$(branch_for_worktree_path "$MAIN_WORKTREE" "$CURRENT_WORKTREE")
   [ -n "$branch" ] || return 0
-  target="$HOME/.worktrees/$PROJECT/$branch"
+  target=$(target_path "$branch")
   same_path "$CURRENT_WORKTREE" "$target" || return 0
   printf '%s\n' "$branch"
 }
 
 cmd_init() {
-  [ "$#" -eq 0 ] || usage_error "wt --init takes no arguments"
-
   resolve_context
   [ -n "$CURRENT_WORKTREE" ] || die "cannot determine the current worktree"
 
-  hook=$(init_script_path)
-  if [ ! -e "$hook" ] && [ ! -L "$hook" ]; then
-    die "no init script at $hook"
-  fi
-  if [ ! -f "$hook" ] || [ ! -x "$hook" ]; then
-    die "init script is not executable: $hook"
-  fi
+  [ "$#" -eq 0 ] || usage_error "wt --init takes no arguments"
+
+  resolve_init_script || die "$INIT_SCRIPT_ERROR"
 
   name=$(current_name)
-  run_init_script "$CURRENT_WORKTREE" "$name" 0
+  run_init_script "$CURRENT_WORKTREE" "$name"
   init_status=$?
-  [ "$init_status" -eq 0 ] || die "init script failed (exit $init_status): $hook"
+  [ "$init_status" -eq 0 ] || die "init script failed (exit $init_status): $INIT_SCRIPT"
 }
 
 cmd_rm() {

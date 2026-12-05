@@ -1,6 +1,6 @@
 # Init scripts live outside the repository
 
-When `wt` creates a linked worktree, it looks for an executable at `$HOME/.worktrees/<project>/.init` instead of for a script committed in the repository. The init script is a user preference for a workflow rather than a capability every project must adopt: living outside the repository lets it be private and gitignored, gives every worktree of a project one canonical script, and avoids executing setup code supplied by the branch the new worktree carries. The cost is that the script does not travel with the repository, and two clones whose main worktree directories share a basename share a script, consistent with ADR-0001.
+When `wt` creates a linked worktree, it looks for an executable at `$HOME/.worktrees/<project>/.init` instead of for a script committed in the repository. The init script is a user preference for a workflow rather than a capability every project must adopt: living outside the repository lets it be private and outside version control, gives every worktree of a project one canonical script, and avoids executing setup code supplied by the branch the new worktree carries. The cost is that the script does not travel with the repository, and two clones whose main worktree directories share a basename share a script, consistent with ADR-0001.
 
 ## Considered Options
 
