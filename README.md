@@ -53,7 +53,7 @@ Outside a repository, `wt` and `wt ls` error; `wt rm` accepts a path so it can t
 - An existing local branch is attached. A branch that exists only as `origin/<name>` becomes a tracking branch.
 - `wt <name>` is idempotent: if the branch is already checked out anywhere, you are taken there.
 - `wt rm` refuses a dirty worktree unless `-f` is given. It deletes the branch when merged into the default branch, and keeps an unmerged branch unless `-f` is given.
-- The main worktree is never removed. A stale registration whose directory vanished is pruned.
+- The main worktree is never removed. A stale registration whose directory vanished is pruned when removing it by name from inside its project; from outside a project there is no repository to infer from a missing path.
 - Slashes in a name create nested targets: `feature/x` → `~/.worktrees/<project>/feature/x`.
 - `rm`, `ls`, and `help` are reserved names.
 

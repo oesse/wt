@@ -1,7 +1,7 @@
 SHELL := /bin/sh
 
-BINDIR ?= $(HOME)/.local/bin
-CONFIGDIR ?= $(HOME)/.config/wt
+BIN_DIR := $(HOME)/.local/bin
+CONFIG_DIR := $(HOME)/.config/wt
 
 REPO := $(CURDIR)
 
@@ -12,7 +12,7 @@ test:
 
 install:
 	@set -eu; \
-	mkdir -p "$(BINDIR)" "$(CONFIGDIR)"; \
+	mkdir -p "$(BIN_DIR)" "$(CONFIG_DIR)"; \
 	link() { \
 	  src=$$1; dest=$$2; \
 	  if [ -L "$$dest" ]; then \
@@ -24,9 +24,9 @@ install:
 	  fi; \
 	  ln -s "$$src" "$$dest"; \
 	}; \
-	link "$(REPO)/bin/wt" "$(BINDIR)/wt"; \
-	link "$(REPO)/shell/wt.zsh" "$(CONFIGDIR)/wt.zsh"; \
-	link "$(REPO)/shell/wt.bash" "$(CONFIGDIR)/wt.bash"; \
+	link "$(REPO)/bin/wt" "$(BIN_DIR)/wt"; \
+	link "$(REPO)/shell/wt.zsh" "$(CONFIG_DIR)/wt.zsh"; \
+	link "$(REPO)/shell/wt.bash" "$(CONFIG_DIR)/wt.bash"; \
 	printf '%s\n' "" "Installed wt." "" \
 	  "Add to ~/.zshrc:" \
 	  '  path+=("$$HOME/.local/bin")' \
@@ -45,7 +45,7 @@ uninstall:
 	    rm -f "$$dest"; \
 	  fi; \
 	}; \
-	unlink "$(REPO)/bin/wt" "$(BINDIR)/wt"; \
-	unlink "$(REPO)/shell/wt.zsh" "$(CONFIGDIR)/wt.zsh"; \
-	unlink "$(REPO)/shell/wt.bash" "$(CONFIGDIR)/wt.bash"; \
+	unlink "$(REPO)/bin/wt" "$(BIN_DIR)/wt"; \
+	unlink "$(REPO)/shell/wt.zsh" "$(CONFIG_DIR)/wt.zsh"; \
+	unlink "$(REPO)/shell/wt.bash" "$(CONFIG_DIR)/wt.bash"; \
 	echo "Uninstalled wt."

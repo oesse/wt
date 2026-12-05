@@ -128,7 +128,7 @@ run_wt() {
     (
       cd -P "$dir" || exit 99
       PATH="$BIN_DIR:$PATH" \
-      HOME="$HOME_DIR" \
+      HOME="${HOME_OVERRIDE:-$HOME_DIR}" \
       XDG_CONFIG_HOME="$HOME_DIR/.config" \
       GIT_CONFIG_GLOBAL="$HOME_DIR/.gitconfig" \
       GIT_CONFIG_SYSTEM=/dev/null \
@@ -144,7 +144,7 @@ run_wt() {
     (
       cd -P "$dir" || exit 99
       PATH="$BIN_DIR:$PATH" \
-      HOME="$HOME_DIR" \
+      HOME="${HOME_OVERRIDE:-$HOME_DIR}" \
       XDG_CONFIG_HOME="$HOME_DIR/.config" \
       GIT_CONFIG_GLOBAL="$HOME_DIR/.gitconfig" \
       GIT_CONFIG_SYSTEM=/dev/null \
@@ -170,6 +170,7 @@ run_test() {
   HOME_DIR=$(cd "$HOME_DIR" && pwd -P)
   BIN_DIR="$ROOT/bin"
   WT_WRAPPER_OVERRIDE=""
+  HOME_OVERRIDE=""
   export HOME_DIR
   "test_$name"
   if [ "$TEST_FAILED" -eq 0 ]; then
@@ -229,6 +230,23 @@ test_list_abbreviates_home() {
   fi
 }
 
+test_list_abbreviates_symlinked_home() {
+  real_home="$WORK/real-home"
+  link_home="$WORK/link-home"
+  mkdir -p "$real_home"
+  ln -s "$real_home" "$link_home"
+  HOME_OVERRIDE="$link_home"
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" worktree add -q -b x "$link_home/.worktrees/repo/x" main
+  run_wt "$repo"
+  assert_status 0
+  assert_file_contains "~/.worktrees/repo/x" "$STDOUT" "physical home is abbreviated"
+  if grep -Fq "$(real "$link_home")/.worktrees" "$STDOUT" 2>/dev/null; then
+    test_fail "physical home is not shown" "no $(real "$link_home")" "$(cat "$STDOUT")"
+  fi
+}
+
 test_list_labels_detached_worktrees() {
   repo="$WORK/repo"
   make_repo "$repo"
@@ -260,7 +278,7 @@ test_list_from_subdirectory_marks_current() {
   assert_file_contains "  main" "$STDOUT" "main is not marked"
 }
 
-TEST_NAMES="list_outside_repo_errors list_marks_current_worktree list_orders_main_first_then_names list_abbreviates_home list_labels_detached_worktrees list_ls_alias list_from_subdirectory_marks_current"
+TEST_NAMES="list_outside_repo_errors list_marks_current_worktree list_orders_main_first_then_names list_abbreviates_home list_abbreviates_symlinked_home list_labels_detached_worktrees list_ls_alias list_from_subdirectory_marks_current"
 
 # --- Creation ------------------------------------------------------------
 
@@ -403,6 +421,30 @@ test_create_refuses_unregistered_target() {
   assert_branch_missing "$repo" taken
 }
 
+test_create_reports_target_registered_on_another_branch() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  target="$HOME_DIR/.worktrees/repo/feat"
+  git -C "$repo" worktree add -q -b other "$target" main
+  run_wt "$repo" feat
+  assert_status 1
+  assert_file_contains "worktree for 'other'" "$STDERR" "collision names the occupying branch"
+  assert_registered "$repo" "$(real "$target")" "existing worktree is untouched"
+}
+
+test_create_does_not_fetch() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  add_origin "$repo"
+  git -C "$repo" push -q origin main:remote-only
+  git -C "$repo" branch -D remote-only >/dev/null 2>&1 || true
+  git -C "$repo" remote set-url origin "$WORK/no-such-remote.git"
+  target="$HOME_DIR/.worktrees/repo/remote-only"
+  run_wt "$repo" remote-only
+  assert_status 0
+  assert_file_exists "$target/file.txt" "remote branch created without fetching"
+}
+
 test_create_outside_repo_errors() {
   mkdir -p "$WORK/outside"
   run_wt "$WORK/outside" feat
@@ -433,7 +475,7 @@ test_create_rejects_invalid_name() {
   assert_branch_missing "$repo" "bad name"
 }
 
-TEST_NAMES="$TEST_NAMES create_new_branch_from_default create_is_idempotent create_attaches_existing_branch create_tracks_remote_only_branch create_uses_default_branch_not_head create_respects_base_override create_uses_origin_head_before_local_main create_slashed_name_creates_nested_target create_goes_to_branch_checked_out_elsewhere create_refuses_unregistered_target create_outside_repo_errors create_from_linked_worktree_resolves_project create_rejects_invalid_name"
+TEST_NAMES="$TEST_NAMES create_new_branch_from_default create_is_idempotent create_attaches_existing_branch create_tracks_remote_only_branch create_uses_default_branch_not_head create_respects_base_override create_uses_origin_head_before_local_main create_slashed_name_creates_nested_target create_goes_to_branch_checked_out_elsewhere create_refuses_unregistered_target create_reports_target_registered_on_another_branch create_does_not_fetch create_outside_repo_errors create_from_linked_worktree_resolves_project create_rejects_invalid_name"
 
 # --- Removal -------------------------------------------------------------
 
@@ -474,6 +516,19 @@ test_rm_path_inside_project() {
   assert_status 0
   assert_file_missing "$feat" "worktree removed by subdirectory path"
   assert_branch_missing "$repo" feat
+}
+
+test_rm_name_beats_path() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  mkdir -p "$repo/feat"
+  printf 'keep\n' >"$repo/feat/file.txt"
+  run_wt "$repo" rm feat
+  assert_status 0
+  assert_file_missing "$feat" "the branch-named worktree was removed"
+  assert_file_contains "keep" "$repo/feat/file.txt" "the same-named directory was left alone"
 }
 
 test_rm_other_project_path_refused_inside_project() {
@@ -599,7 +654,7 @@ test_rm_detached_by_path() {
   assert_file_missing "$detached" "detached worktree removed"
 }
 
-TEST_NAMES="$TEST_NAMES rm_current_goes_to_main rm_named_preserves_subdirectory_cwd rm_path_inside_project rm_other_project_path_refused_inside_project rm_other_project_path_allowed_outside_project rm_name_outside_project_errors rm_no_args_outside_project_errors rm_refuses_main rm_refuses_dirty_and_force_removes rm_keeps_unmerged_branch_then_force_deletes rm_prunes_stale_registration rm_unknown_target_lists_candidates rm_detached_by_path"
+TEST_NAMES="$TEST_NAMES rm_current_goes_to_main rm_named_preserves_subdirectory_cwd rm_path_inside_project rm_name_beats_path rm_other_project_path_refused_inside_project rm_other_project_path_allowed_outside_project rm_name_outside_project_errors rm_no_args_outside_project_errors rm_refuses_main rm_refuses_dirty_and_force_removes rm_keeps_unmerged_branch_then_force_deletes rm_prunes_stale_registration rm_unknown_target_lists_candidates rm_detached_by_path"
 
 # --- Surface and wrappers ------------------------------------------------
 
@@ -609,6 +664,7 @@ test_surface_help_and_version() {
   assert_status 0
   assert_file_contains "usage: wt" "$STDOUT" "help is printed"
   assert_file_empty "$STDERR" "help writes nothing to stderr"
+  assert_eq "cwd unchanged after help" "$(real "$WORK/outside")" "$CWD"
 
   run_wt "$WORK/outside" -h
   assert_status 0
@@ -625,6 +681,7 @@ test_surface_help_and_version() {
   run_wt "$WORK/outside" --version
   assert_status 0
   assert_file_eq "wt 0.1.0" "$STDOUT" "version is printed"
+  assert_eq "cwd unchanged after version" "$(real "$WORK/outside")" "$CWD"
 }
 
 test_surface_usage_errors_exit_2() {
