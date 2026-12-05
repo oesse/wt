@@ -12,3 +12,26 @@ wt() {
   fi
   return "$rc"
 }
+
+# Complete the first argument of wt and the target of wt rm. `command wt`
+# keeps the wrapper's directory-changing behavior out of completion.
+_wt() {
+  local cur prev kind output
+  cur=${COMP_WORDS[COMP_CWORD]}
+  prev=${COMP_WORDS[COMP_CWORD-1]}
+
+  if [ "$prev" = "--base" ]; then
+    COMPREPLY=()
+    return 0
+  fi
+
+  kind=name
+  if [ "${COMP_WORDS[1]:-}" = "rm" ] && [ "$COMP_CWORD" -ge 2 ]; then
+    kind=rm
+  fi
+
+  output=$(command wt --complete "$kind" 2>/dev/null)
+  COMPREPLY=( $(compgen -W "$output" -- "$cur") )
+}
+
+complete -F _wt wt

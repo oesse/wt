@@ -23,6 +23,8 @@ path+=("$HOME/.local/bin")
 source "$HOME/.config/wt/wt.zsh"
 ```
 
+Source `wt.zsh` after `compinit` has run so tab completion registers.
+
 For bash, add:
 
 ```sh
@@ -47,6 +49,15 @@ wt rm -f feature/login
 
 Outside a repository, `wt` and `wt ls` error; `wt rm` accepts a path so it can target any project's worktree. Inside a repository, a removal path must belong to the current project.
 
+## Completion
+
+Sourcing the wrapper also enables completion:
+
+- `wt <TAB>` completes existing branch names and the `wt` subcommands.
+- `wt rm <TAB>` completes the Names of this project's linked worktrees.
+
+For zsh, source `wt.zsh` after `compinit` has run. Bash needs no extra setup.
+
 ## Behavior
 
 - A new branch starts from the default branch: `origin/HEAD`, else `main`, else `master`, else the current `HEAD`. `--base` overrides this. No fetching.
@@ -61,4 +72,4 @@ The executable alone cannot change your shell's directory; it prints the chosen 
 
 ## Design
 
-`GLOSSARY.md` defines the project vocabulary, `docs/adr/` records load-bearing decisions, and `.scratch/wt-cli/spec.md` holds the local spec.
+`GLOSSARY.md` defines the project vocabulary, `docs/adr/` records load-bearing decisions, `.scratch/wt-cli/spec.md` holds the local spec, and `.scratch/completion/spec.md` covers completion.

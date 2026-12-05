@@ -2,7 +2,7 @@
 # wt - a minimal, opinionated git worktree CLI.
 set -u
 
-WT_VERSION=0.1.0
+WT_VERSION=0.2.0
 
 die() {
   printf 'wt: %s\n' "$*" >&2
@@ -170,6 +170,76 @@ default_start_point() {
 worktree_path_for_branch() {
   worktree_records . \
     | awk -F '\t' -v want="refs/heads/$1" '$2 == want { print $1; exit }'
+}
+
+# Emit completion candidates for the shell adapters. The adapters filter by
+# the current word; these functions return the whole set for the position.
+complete_static_name() {
+  printf '%s\n' ls rm help -h --help --version --base
+}
+
+complete_static_rm() {
+  printf '%s\n' -f -h --help
+}
+
+complete_name() {
+  {
+    complete_static_name
+    if git rev-parse --git-common-dir >/dev/null 2>&1 \
+      && [ "$(git rev-parse --is-bare-repository 2>/dev/null || true)" != "true" ]; then
+      git for-each-ref --format='%(refname) %(symref)' refs/heads refs/remotes/origin 2>/dev/null \
+        | awk '
+            function reserved(n) { return n == "ls" || n == "rm" || n == "help" }
+            /^refs\/heads\// {
+              n = substr($1, 12)
+              if (reserved(n)) next
+              localref[n] = 1
+              print n
+              next
+            }
+            /^refs\/remotes\/origin\// {
+              n = substr($1, 21)
+              if ($2 != "" || n == "HEAD" || reserved(n)) next
+              remoteref[n] = 1
+              next
+            }
+            END {
+              for (n in remoteref) if (!(n in localref)) print n
+            }
+          '
+    fi
+  } | LC_ALL=C sort -u
+}
+
+complete_rm() {
+  {
+    complete_static_rm
+    if common=$(absolute_common_dir . 2>/dev/null); then
+      if [ "$(git rev-parse --is-bare-repository 2>/dev/null || true)" != "true" ]; then
+        main_worktree=$(dirname "$common")
+        worktree_records . 2>/dev/null | awk -F '\t' -v main="$main_worktree" '
+          $1 == main { next }
+          $4 == 1 { next }
+          $2 == "" { next }
+          {
+            name = $2
+            sub(/^refs\/heads\//, "", name)
+            print name
+          }
+        '
+      fi
+    fi
+  } | LC_ALL=C sort -u
+}
+
+cmd_complete() {
+  kind=${1:-}
+  [ "$#" -le 1 ] || usage_error "wt --complete takes one kind"
+  case $kind in
+    name) complete_name ;;
+    rm) complete_rm ;;
+    *) usage_error "unknown completion kind: $kind" ;;
+  esac
 }
 
 branch_for_worktree_path() {
@@ -462,6 +532,10 @@ main() {
   case $1 in
     -h|--help|help)
       print_help
+      ;;
+    --complete)
+      shift
+      cmd_complete "$@"
       ;;
     --version)
       printf 'wt %s\n' "$WT_VERSION"

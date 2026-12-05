@@ -64,6 +64,19 @@ assert_file_missing() {
   fi
 }
 
+assert_line() {
+  grep -Fqx -- "$1" "$2" 2>/dev/null || test_fail "$3" "line: $1" "missing"
+}
+
+assert_no_line() {
+  grep -Fqx -- "$1" "$2" 2>/dev/null && test_fail "$3" "no line: $1" "present"
+}
+
+assert_line_count() {
+  actual=$(grep -Fxc -- "$1" "$2" 2>/dev/null || true)
+  [ "$actual" = "$3" ] || test_fail "$4" "$1 x$3" "$1 x$actual"
+}
+
 assert_branch_exists() {
   git -C "$1" show-ref --verify --quiet "refs/heads/$2" \
     || test_fail "${3:-branch $2 exists}" "branch $2 exists" "missing"
@@ -158,6 +171,34 @@ run_wt() {
   fi
   STATUS=$?
   CWD=$(cat "$CWD_FILE" 2>/dev/null || true)
+}
+
+run_shell_script() {
+  shell=$1
+  dir=$2
+  script=$3
+  SHELL_OUT="$WORK/shell-out"
+  SHELL_ERR="$WORK/shell-err"
+  (
+    cd -P "$dir" || exit 99
+    export PATH="$BIN_DIR:$PATH"
+    export HOME="${HOME_OVERRIDE:-$HOME_DIR}"
+    export XDG_CONFIG_HOME="$HOME_DIR/.config"
+    export GIT_CONFIG_GLOBAL="$HOME_DIR/.gitconfig"
+    export GIT_CONFIG_SYSTEM=/dev/null
+    export GIT_CONFIG_NOSYSTEM=1
+    export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
+    export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com
+    export WT_WRAPPER="$ROOT/shell/wt.$shell"
+    if [ "$shell" = "zsh" ]; then
+      zsh -f -c 'eval "$1"' wt "$script"
+    else
+      bash --noprofile --norc -c 'eval "$1"' wt "$script"
+    fi
+  ) >"$SHELL_OUT" 2>"$SHELL_ERR"
+  SHELL_STATUS=$?
+  SHELL_OUTPUT=$(cat "$SHELL_OUT" 2>/dev/null || true)
+  SHELL_ERROR=$(cat "$SHELL_ERR" 2>/dev/null || true)
 }
 
 run_test() {
@@ -477,6 +518,202 @@ test_create_rejects_invalid_name() {
 
 TEST_NAMES="$TEST_NAMES create_new_branch_from_default create_is_idempotent create_attaches_existing_branch create_tracks_remote_only_branch create_uses_default_branch_not_head create_respects_base_override create_uses_origin_head_before_local_main create_slashed_name_creates_nested_target create_goes_to_branch_checked_out_elsewhere create_refuses_unregistered_target create_reports_target_registered_on_another_branch create_does_not_fetch create_outside_repo_errors create_from_linked_worktree_resolves_project create_rejects_invalid_name"
 
+# --- Completion ----------------------------------------------------------
+
+test_complete_name_lists_branches_and_commands() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" branch feat/x main
+  git -C "$repo" branch existing main
+  git -C "$repo" branch ls main
+  run_wt "$repo" --complete name
+  assert_status 0
+  assert_file_empty "$STDERR" "completion writes nothing to stderr"
+  assert_line "main" "$STDOUT" "default branch is offered"
+  assert_line "feat/x" "$STDOUT" "slashed branch is offered"
+  assert_line "existing" "$STDOUT" "existing branch is offered"
+  assert_line "ls" "$STDOUT" "subcommand is offered"
+  assert_line_count "ls" "$STDOUT" 1 "reserved branch is not duplicated"
+  assert_line "rm" "$STDOUT" "rm is offered"
+  assert_line "help" "$STDOUT" "help is offered"
+  assert_line "--base" "$STDOUT" "--base is offered"
+  assert_no_line "--complete" "$STDOUT" "internal query is not offered"
+  assert_eq "cwd is unchanged" "$(real "$repo")" "$CWD"
+}
+
+test_complete_name_dedupes_origin_branches() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  add_origin "$repo"
+  git -C "$repo" push -q origin main:remote-only
+  git -C "$repo" branch duplicate main
+  git -C "$repo" push -q origin duplicate
+  git -C "$repo" remote set-head origin -a >/dev/null
+  run_wt "$repo" --complete name
+  assert_status 0
+  assert_file_empty "$STDERR" "completion writes nothing to stderr"
+  assert_line "remote-only" "$STDOUT" "origin-only branch is offered"
+  assert_line_count "remote-only" "$STDOUT" 1 "origin-only branch appears once"
+  assert_no_line "origin/remote-only" "$STDOUT" "origin prefix is stripped"
+  assert_line_count "duplicate" "$STDOUT" 1 "local and origin duplicate appears once"
+  assert_line_count "main" "$STDOUT" 1 "main and origin/main appear once"
+  assert_no_line "origin/main" "$STDOUT" "origin/main does not replace main"
+  assert_no_line "origin/HEAD" "$STDOUT" "origin/HEAD is not offered"
+  assert_no_line "HEAD" "$STDOUT" "origin/HEAD is not shortened to HEAD"
+}
+
+test_complete_name_outside_repo_lists_commands_only() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" --complete name
+  assert_status 0
+  assert_file_empty "$STDERR" "completion writes nothing to stderr"
+  assert_line "ls" "$STDOUT" "ls is offered"
+  assert_line "rm" "$STDOUT" "rm is offered"
+  assert_line "help" "$STDOUT" "help is offered"
+  assert_line "--base" "$STDOUT" "--base is offered"
+  assert_no_line "main" "$STDOUT" "no branch is offered outside a repository"
+}
+
+test_complete_rm_lists_linked_worktree_names() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" branch unworked main
+  run_wt "$repo" feat
+  run_wt "$repo" other
+  run_wt "$repo" nested/name
+  detached="$WORK/detached"
+  git -C "$repo" worktree add -q --detach "$detached" main
+  run_wt "$repo" --complete rm
+  assert_status 0
+  assert_file_empty "$STDERR" "completion writes nothing to stderr"
+  assert_line "feat" "$STDOUT" "linked worktree is offered"
+  assert_line "other" "$STDOUT" "second linked worktree is offered"
+  assert_line "nested/name" "$STDOUT" "slashed worktree name is offered"
+  assert_no_line "main" "$STDOUT" "main worktree is not offered"
+  assert_no_line "unworked" "$STDOUT" "branch without a worktree is not offered"
+  assert_no_line "(detached" "$STDOUT" "detached worktree is not offered"
+  assert_line "-f" "$STDOUT" "force flag is offered"
+  assert_line "-h" "$STDOUT" "help flag is offered"
+  assert_line "--help" "$STDOUT" "long help flag is offered"
+}
+
+test_complete_rm_includes_current_worktree() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  feat="$HOME_DIR/.worktrees/repo/feat"
+  run_wt "$repo" feat
+  run_wt "$feat" --complete rm
+  assert_status 0
+  assert_line "feat" "$STDOUT" "current worktree is offered"
+  assert_no_line "main" "$STDOUT" "main worktree is not offered"
+}
+
+test_complete_rm_outside_repo_lists_flags_only() {
+  mkdir -p "$WORK/outside"
+  run_wt "$WORK/outside" --complete rm
+  assert_status 0
+  assert_file_empty "$STDERR" "completion writes nothing to stderr"
+  assert_line "-f" "$STDOUT" "force flag is offered"
+  assert_line "-h" "$STDOUT" "help flag is offered"
+  assert_line "--help" "$STDOUT" "long help flag is offered"
+  assert_eq "only flags are offered" 3 "$(grep -c . "$STDOUT")"
+}
+
+test_complete_unknown_kind_is_usage_error() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  run_wt "$repo" --complete nope
+  assert_status 2
+  assert_file_contains "unknown completion kind" "$STDERR" "unknown kind is explained"
+}
+
+test_complete_wiring() {
+  repo="$WORK/repo"
+  make_repo "$repo"
+  git -C "$repo" branch feat main
+  git -C "$repo" worktree add -q -b linked "$WORK/linked" main
+
+  if [ "$TEST_SHELL" = "zsh" ]; then
+    run_shell_script zsh "$repo" '
+source "$WT_WRAPPER" || exit 98
+compadd() { shift; print -rl -- "$@" }
+words=(wt "")
+CURRENT=2
+_wt
+'
+    assert_eq "zsh completion exits 0" 0 "$SHELL_STATUS"
+    assert_file_empty "$SHELL_ERR" "zsh completion writes nothing to stderr"
+    assert_line "feat" "$SHELL_OUT" "zsh completes a branch"
+    assert_line "rm" "$SHELL_OUT" "zsh completes a subcommand"
+
+    run_shell_script zsh "$repo" '
+source "$WT_WRAPPER" || exit 98
+compadd() { shift; print -rl -- "$@" }
+words=(wt rm "")
+CURRENT=3
+_wt
+'
+    assert_eq "zsh rm completion exits 0" 0 "$SHELL_STATUS"
+    assert_line "linked" "$SHELL_OUT" "zsh completes a linked worktree"
+    assert_no_line "main" "$SHELL_OUT" "zsh omits the main worktree"
+
+    run_shell_script zsh "$repo" '
+source "$WT_WRAPPER" || exit 98
+compadd() { shift; print -rl -- "$@" }
+words=(wt feat --base "")
+CURRENT=4
+_wt
+'
+    assert_eq "zsh --base completion produces nothing" "" "$SHELL_OUTPUT"
+
+    run_shell_script zsh "$WORK" '
+compdef() { print -r -- "$*" }
+source "$WT_WRAPPER" || exit 98
+'
+    assert_eq "zsh registers completion" "_wt wt" "$SHELL_OUTPUT"
+  else
+    run_shell_script bash "$repo" '
+source "$WT_WRAPPER" || exit 98
+COMP_WORDS=(wt "")
+COMP_CWORD=1
+_wt
+if [ "${#COMPREPLY[@]}" -gt 0 ]; then printf "%s\n" "${COMPREPLY[@]}"; fi
+'
+    assert_eq "bash completion exits 0" 0 "$SHELL_STATUS"
+    assert_file_empty "$SHELL_ERR" "bash completion writes nothing to stderr"
+    assert_line "feat" "$SHELL_OUT" "bash completes a branch"
+    assert_line "rm" "$SHELL_OUT" "bash completes a subcommand"
+
+    run_shell_script bash "$repo" '
+source "$WT_WRAPPER" || exit 98
+COMP_WORDS=(wt rm "")
+COMP_CWORD=2
+_wt
+if [ "${#COMPREPLY[@]}" -gt 0 ]; then printf "%s\n" "${COMPREPLY[@]}"; fi
+'
+    assert_eq "bash rm completion exits 0" 0 "$SHELL_STATUS"
+    assert_line "linked" "$SHELL_OUT" "bash completes a linked worktree"
+    assert_no_line "main" "$SHELL_OUT" "bash omits the main worktree"
+
+    run_shell_script bash "$repo" '
+source "$WT_WRAPPER" || exit 98
+COMP_WORDS=(wt feat --base "")
+COMP_CWORD=3
+_wt
+if [ "${#COMPREPLY[@]}" -gt 0 ]; then printf "%s\n" "${COMPREPLY[@]}"; fi
+'
+    assert_eq "bash --base completion produces nothing" "" "$SHELL_OUTPUT"
+
+    run_shell_script bash "$WORK" '
+source "$WT_WRAPPER" || exit 98
+complete -p wt
+'
+    assert_eq "bash registers completion" "complete -F _wt wt" "$SHELL_OUTPUT"
+  fi
+}
+
+TEST_NAMES="$TEST_NAMES complete_name_lists_branches_and_commands complete_name_dedupes_origin_branches complete_name_outside_repo_lists_commands_only complete_rm_lists_linked_worktree_names complete_rm_includes_current_worktree complete_rm_outside_repo_lists_flags_only complete_unknown_kind_is_usage_error complete_wiring"
+
 # --- Removal -------------------------------------------------------------
 
 test_rm_current_goes_to_main() {
@@ -680,7 +917,7 @@ test_surface_help_and_version() {
 
   run_wt "$WORK/outside" --version
   assert_status 0
-  assert_file_eq "wt 0.1.0" "$STDOUT" "version is printed"
+  assert_file_eq "wt 0.2.0" "$STDOUT" "version is printed"
   assert_eq "cwd unchanged after version" "$(real "$WORK/outside")" "$CWD"
 }
 
