@@ -113,4 +113,4 @@ The executable alone cannot change your shell's directory; it prints the chosen 
 
 ## Design
 
-`GLOSSARY.md` defines the project vocabulary, `docs/adr/` records load-bearing decisions, `.scratch/wt-cli/spec.md` holds the local spec, `.scratch/completion/spec.md` covers completion, and `.scratch/init-hook/spec.md` covers the init script.
+`GLOSSARY.md` defines the project vocabulary and `docs/adr/` records load-bearing decisions.
